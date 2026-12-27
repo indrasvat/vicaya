@@ -110,6 +110,15 @@ impl Pty {
         fs::write(state.path().join("fixture.txt"), "preview contents").unwrap();
         let ordinary = "#!/bin/sh\nprintf '%s\n' \"$0\" >> actions\n";
         let waiting = "#!/bin/sh\nprintf 'helper PID %s\n' \"$$\"\nread line < helper-fifo\n";
+        let editor = r#"#!/bin/sh
+/bin/stty isig
+trap 'printf "editor handled SIGINT\n"' INT
+trap '' HUP
+printf 'helper PID %s\n' "$$"
+exec 3<helper-fifo
+printf 'editor ready\n'
+{ read -r line <&3 || read -r line <&3; } && printf '%s\n' "$line" > fixture.txt
+"#;
         if case.ends_with(" wait") {
             let fifo = std::ffi::CString::new(
                 state
@@ -124,9 +133,9 @@ impl Pty {
         }
         for tool in ["pbcopy", "xclip", "open", "xdg-open", "editor"] {
             let path = state.path().join(tool);
-            let stand_in = if (case == "clipboard wait" && matches!(tool, "pbcopy" | "xclip"))
-                || (case == "editor wait" && tool == "editor")
-            {
+            let stand_in = if case == "editor wait" && tool == "editor" {
+                editor
+            } else if case == "clipboard wait" && matches!(tool, "pbcopy" | "xclip") {
                 waiting
             } else {
                 ordinary
@@ -288,41 +297,79 @@ fn worker_panic_reports_after_the_last_frame_and_restore() {
     assert!(frame < restored && restored < diagnostic, "{output:?}");
 }
 
+fn open_helper_fifo(pty: &mut Pty) -> File {
+    pty.wait_for(b"helper PID ");
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        if let Ok(writer) = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(pty.state.path().join("helper-fifo"))
+        {
+            return writer;
+        }
+        assert!(Instant::now() < deadline);
+        pty.read(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn termination_interrupts_helper_waits_and_reaps_the_child() {
-    for case in ["clipboard wait", "editor wait"] {
-        let mut pty = Pty::spawn(case);
-        pty.wait_for(b"helper PID ");
-        let deadline = Instant::now() + BUDGET;
-        let _fifo = loop {
-            if let Ok(writer) = fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(pty.state.path().join("helper-fifo"))
-            {
-                break writer;
-            }
-            assert!(Instant::now() < deadline);
-            pty.read(Duration::from_millis(20));
-        };
-        pty.wait_for(b"\r\n");
-        let output = String::from_utf8_lossy(&pty.output);
-        let pid = output
-            .split("helper PID ")
-            .last()
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .to_owned();
-        pty.signal(libc::SIGTERM).unwrap();
-        assert_eq!(pty.wait_exit().signal(), Some(libc::SIGTERM), "{case}");
-        pty.assert_restored();
-        let status = Command::new("/bin/ps")
-            .args(["-p", &pid, "-o", "pid="])
-            .output()
-            .unwrap();
-        assert!(status.stdout.is_empty(), "{case}: helper still exists");
+fn termination_interrupts_clipboard_wait_and_reaps_the_child() {
+    let mut pty = Pty::spawn("clipboard wait");
+    let _fifo = open_helper_fifo(&mut pty);
+    pty.wait_for(b"\r\n");
+    let output = String::from_utf8_lossy(&pty.output);
+    let pid = output
+        .split("helper PID ")
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    pty.signal(libc::SIGTERM).unwrap();
+    assert_eq!(pty.wait_exit().signal(), Some(libc::SIGTERM));
+    pty.assert_restored();
+    let status = Command::new("/bin/ps")
+        .args(["-p", &pid, "-o", "pid="])
+        .output()
+        .unwrap();
+    assert!(status.stdout.is_empty(), "clipboard helper still exists");
+}
+
+#[test]
+fn ctrl_c_reaches_the_editor_and_vicaya_still_exits_normally() {
+    let mut pty = Pty::spawn("editor wait");
+    let mut fifo = open_helper_fifo(&mut pty);
+    pty.wait_for(b"editor ready");
+    assert!(pty.echo());
+    pty.master.as_mut().unwrap().write_all(b"\x03").unwrap();
+    pty.wait_for(b"editor handled SIGINT");
+    fifo.write_all(b"saved after Ctrl-C\n").unwrap();
+    assert!(pty.wait_exit().success());
+    assert_eq!(
+        fs::read_to_string(pty.state.path().join("fixture.txt")).unwrap(),
+        "saved after Ctrl-C\n"
+    );
+}
+
+#[test]
+fn term_exits_vicaya_while_the_editor_can_still_save() {
+    let mut pty = Pty::spawn("editor wait");
+    let mut fifo = open_helper_fifo(&mut pty);
+    pty.wait_for(b"editor ready");
+    pty.signal(libc::SIGTERM).unwrap();
+    assert_eq!(pty.wait_exit().signal(), Some(libc::SIGTERM));
+    pty.assert_restored();
+    fifo.write_all(b"saved after vicaya exited\n").unwrap();
+    let deadline = Instant::now() + BUDGET;
+    while fs::read_to_string(pty.state.path().join("fixture.txt"))
+        .as_deref()
+        .ok()
+        != Some("saved after vicaya exited\n")
+    {
+        assert!(Instant::now() < deadline, "editor did not save");
+        pty.read(Duration::from_millis(20));
     }
 }
 

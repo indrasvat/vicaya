@@ -17,6 +17,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANICKED: AtomicBool = AtomicBool::new(false);
 static WORKER_PANIC: Mutex<Option<String>> = Mutex::new(None);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+static EDITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -90,6 +91,9 @@ pub fn worker_panicked() -> bool {
 pub struct ShutdownSignals(Vec<(libc::c_int, libc::sigaction)>);
 
 extern "C" fn record_signal(signal: libc::c_int) {
+    if matches!(signal, libc::SIGINT | libc::SIGQUIT) && EDITOR_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
@@ -130,6 +134,17 @@ impl ShutdownSignals {
             }
             std::process::exit(128 + signal);
         }
+    }
+
+    pub fn while_editing<T>(&self, edit: impl FnOnce() -> T) -> T {
+        // Keep caught dispositions so exec resets them in the editor. Only
+        // this process ignores interactive interrupts for the duration.
+        EDITOR_ACTIVE.store(true, Ordering::Relaxed);
+        self.reraise_pending();
+        let result = edit();
+        EDITOR_ACTIVE.store(false, Ordering::Relaxed);
+        self.reraise_pending();
+        result
     }
 }
 

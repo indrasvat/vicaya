@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use vicaya_core::smriti::SmritiAction;
 
 /// Open a file in the user's preferred editor
-fn open_file_in_editor(path: &str) -> Result<()> {
+fn open_file_in_editor(path: &str, signals: &ShutdownSignals) -> Result<()> {
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
         .unwrap_or_else(|_| {
@@ -30,24 +30,28 @@ fn open_file_in_editor(path: &str) -> Result<()> {
             }
         });
 
-    // Execute editor and wait for it to complete
-    let child = Command::new(&editor)
-        .arg(path)
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("Failed to open editor '{}': {}", editor, e))?;
-    wait_for_helper(child, None)?;
-
-    Ok(())
+    signals.while_editing(|| {
+        let mut child = Command::new(&editor)
+            .arg(path)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to open editor '{}': {}", editor, e))?;
+        while child.try_wait()?.is_none() {
+            signals.reraise_pending();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })
 }
 
-fn wait_for_helper(mut child: Child, deadline: Option<Instant>) -> io::Result<()> {
+fn wait_for_clipboard(mut child: Child) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());
         }
         let reason = if terminal::interrupted() {
             io::ErrorKind::Interrupted
-        } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        } else if Instant::now() >= deadline {
             io::ErrorKind::TimedOut
         } else {
             std::thread::sleep(Duration::from_millis(20));
@@ -108,9 +112,7 @@ fn run_with(make_app: impl FnOnce() -> AppState) -> Result<()> {
 
     // Open file in editor if requested
     if let Some(path) = app.open_in_editor {
-        let result = open_file_in_editor(&path);
-        signals.reraise_pending();
-        result?;
+        open_file_in_editor(&path, &signals)?;
     }
 
     if let Err(err) = res {
@@ -1140,7 +1142,7 @@ fn copy_to_clipboard(path: &str, app: &mut AppState) {
     };
     let result = command.stdin(Stdio::piped()).spawn().and_then(|mut child| {
         let input = child.stdin.take().unwrap().write_all(path.as_bytes());
-        let wait = wait_for_helper(child, Some(Instant::now() + Duration::from_secs(5)));
+        let wait = wait_for_clipboard(child);
         input.and(wait)
     });
 
