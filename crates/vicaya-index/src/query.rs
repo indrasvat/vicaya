@@ -116,11 +116,10 @@ impl<'a> QueryEngine<'a> {
         let mut ranked = Vec::new();
         for file_id in candidates {
             if let Some(result) = self.score_candidate(file_id, &normalized, &context) {
-                self.push_ranked_candidate(&mut ranked, result, query.limit);
+                ranked.push(result);
             }
         }
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, query.limit)
     }
 
     /// Execute a query against a pre-filtered set of file IDs.
@@ -272,12 +271,11 @@ impl<'a> QueryEngine<'a> {
             }
 
             if let Some(result) = self.score_candidate(file_id, query, context) {
-                self.push_ranked_candidate(&mut ranked, result, limit);
+                ranked.push(result);
             }
         }
 
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, limit)
     }
 
     fn search_file_ids_normalized(
@@ -294,38 +292,23 @@ impl<'a> QueryEngine<'a> {
         let mut ranked = Vec::new();
         for &file_id in file_ids {
             if let Some(result) = self.score_candidate(file_id, query, context) {
-                self.push_ranked_candidate(&mut ranked, result, limit);
+                ranked.push(result);
             }
         }
 
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, limit)
     }
 
-    fn sort_ranked_results(&self, ranked: &mut [(SearchResult, RankFeatures)]) {
-        ranked.sort_by(Self::compare_ranked);
-    }
-
-    fn push_ranked_candidate(
-        &self,
-        ranked: &mut Vec<(SearchResult, RankFeatures)>,
-        candidate: (SearchResult, RankFeatures),
+    fn rank_results(
+        mut ranked: Vec<(SearchResult, RankFeatures)>,
         limit: usize,
-    ) {
-        if ranked.len() < limit {
-            ranked.push(candidate);
-            return;
+    ) -> Vec<SearchResult> {
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, Self::compare_ranked);
+            ranked.truncate(limit);
         }
-
-        if let Some((worst_index, worst)) = ranked
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| Self::compare_ranked(a, b))
-        {
-            if Self::compare_ranked(&candidate, worst) == Ordering::Less {
-                ranked[worst_index] = candidate;
-            }
-        }
+        ranked.sort_by(Self::compare_ranked);
+        ranked.into_iter().map(|(result, _)| result).collect()
     }
 
     fn compare_ranked(

@@ -520,7 +520,9 @@ refused socket allows stale PID file cleanup and a fresh auto-start. A socket
 that connects but fails to return valid status blocks start and upgrade.
 
 Stop verifies `Status` and requests `Shutdown` on the same connection, then
-waits for the socket to be unlinked. Using that connection avoids a race
+waits for the socket to be unlinked. The daemon acknowledges shutdown before
+leaving the serve loop. It cancels an in-progress filesystem scan and lets
+any snapshot write already in progress finish. Using the same connection avoids a race
 between checking a PID and signaling a reused PID. The PID file and existing
 `Status` and `Shutdown` messages retain their formats for mixed versions.
 

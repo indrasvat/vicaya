@@ -183,24 +183,25 @@ impl Pty {
         }
     }
 
-    fn signal(&mut self, sig: libc::c_int) {
+    fn signal(&mut self, sig: libc::c_int) -> io::Result<()> {
         let pid = self.child.id().to_string();
-        let identity = || {
-            Command::new("/bin/ps")
-                .args(["-ww", "-p", &pid, "-o", "lstart=", "-o", "command="])
-                .output()
-                .unwrap()
-                .stdout
-        };
-        let before = identity();
-        assert!(String::from_utf8_lossy(&before).contains("app::terminal_pty_tests::pty_child"));
-        assert_eq!(before, identity());
-        assert!(self.child.try_wait().unwrap().is_none());
+        let identity = Command::new("/bin/ps")
+            .args(["-ww", "-p", &pid, "-o", "lstart=", "-o", "command="])
+            .output()?;
+        let identity = String::from_utf8_lossy(&identity.stdout);
+        if !identity.contains("app::terminal_pty_tests::pty_child")
+            || identity.split_whitespace().count() < 6
+            || self.child.try_wait()?.is_some()
+        {
+            return Err(io::Error::other(format!(
+                "could not verify PTY child {pid}"
+            )));
+        }
         // SAFETY: exclusively owned child, checked above and unreaped until after kill.
-        assert_eq!(
-            unsafe { libc::kill(self.child.id() as libc::pid_t, sig) },
-            0
-        );
+        if unsafe { libc::kill(self.child.id() as libc::pid_t, sig) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn echo(&self) -> bool {
@@ -226,8 +227,7 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            self.signal(libc::SIGKILL);
+        if matches!(self.child.try_wait(), Ok(None)) && self.signal(libc::SIGKILL).is_ok() {
             let _ = self.child.wait();
         }
     }
@@ -248,7 +248,7 @@ fn signals_restore_the_pty() {
         let mut pty = Pty::spawn("results");
         pty.wait_for(b"\x1b[?25l");
         assert!(!pty.echo(), "PTY never entered raw mode");
-        pty.signal(sig);
+        pty.signal(sig).unwrap();
         assert_eq!(pty.wait_exit().signal(), Some(sig));
         pty.assert_restored();
     }

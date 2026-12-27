@@ -27,6 +27,11 @@ impl Scanner {
 
     /// Scan all configured roots and build an index.
     pub fn scan(&self) -> Result<IndexSnapshot> {
+        self.scan_until_cancelled(|| false)
+    }
+
+    /// Scan the roots, discarding the partial snapshot if cancellation is requested.
+    pub fn scan_until_cancelled(&self, cancelled: impl Fn() -> bool) -> Result<IndexSnapshot> {
         info!("Starting filesystem scan");
 
         let mut file_table = FileTable::new();
@@ -35,9 +40,18 @@ impl Scanner {
 
         for root in &self.config.index_roots {
             info!("Scanning root: {}", root.display());
-            self.scan_root(root, &mut file_table, &mut string_arena, &mut trigram_index)?;
+            self.scan_root(
+                root,
+                &mut file_table,
+                &mut string_arena,
+                &mut trigram_index,
+                &cancelled,
+            )?;
         }
 
+        if cancelled() {
+            return Err(vicaya_core::Error::Scanner("Scan cancelled".into()));
+        }
         info!("Scan complete: {} files indexed", file_table.len());
 
         Ok(IndexSnapshot {
@@ -54,6 +68,7 @@ impl Scanner {
         file_table: &mut FileTable,
         string_arena: &mut StringArena,
         trigram_index: &mut TrigramIndex,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
         let mut scanned_entries = 0usize;
         let mut entry_errors = 0usize;
@@ -72,6 +87,9 @@ impl Scanner {
             });
 
         for entry in walker.build() {
+            if cancelled() {
+                return Err(vicaya_core::Error::Scanner("Scan cancelled".into()));
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => {
@@ -361,6 +379,22 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    #[test]
+    fn cancelled_scan_discards_partial_index() {
+        use std::cell::Cell;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("entry.txt"), "").unwrap();
+        let checked = Cell::new(0);
+        let scan = Scanner::new(test_config(root.path(), true)).scan_until_cancelled(|| {
+            checked.set(checked.get() + 1);
+            checked.get() == 2
+        });
+        assert!(
+            matches!(scan, Err(vicaya_core::Error::Scanner(message)) if message == "Scan cancelled")
+        );
     }
 
     #[test]

@@ -253,7 +253,6 @@ fn truncate_path(path: &str, width: usize, show_full: bool) -> String {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
-    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn long_unicode_paths_render_at_every_width() {
