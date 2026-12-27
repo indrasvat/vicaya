@@ -3,9 +3,40 @@
 //! Note: These tests use a shared mutex to ensure serial execution since they
 //! all operate on the same PID file. This prevents race conditions.
 
-use std::thread;
-use std::time::Duration;
 use vicaya_core::daemon;
+
+#[test]
+fn pid_file_alone_does_not_identify_a_live_daemon() {
+    with_test_vicaya_dir(|dir| {
+        // EOF on the private stdin closes this child without signalling it.
+        let mut unrelated = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = unrelated.id().to_string();
+        let identity = std::process::Command::new("ps")
+            .args(["-p", &pid, "-o", "lstart=", "-o", "command="])
+            .output()
+            .unwrap();
+        let identity = String::from_utf8(identity.stdout).unwrap();
+        assert!(
+            identity.trim_end().ends_with("/bin/cat") && identity.split_whitespace().count() >= 6
+        );
+        let path = dir.join("daemon.pid");
+        std::fs::write(&path, &pid).unwrap();
+        let running = daemon::is_running();
+        let stale_file_removed = !path.exists();
+        // The old implementation sends SIGTERM on this path if is_running is true.
+        let stop_refused = !running && daemon::stop_daemon().is_err();
+        let was_alive = unrelated.try_wait().unwrap().is_none();
+        drop(unrelated.stdin.take());
+        unrelated.wait().unwrap();
+
+        assert!(was_alive);
+        assert!(!running && stale_file_removed && stop_refused);
+    });
+}
 
 fn with_test_vicaya_dir<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
     let _lock = vicaya_core::paths::test_env_lock();
@@ -24,9 +55,6 @@ fn test_daemon_pid_lifecycle() {
     with_test_vicaya_dir(|_| {
         // Clean up any existing PID file first
         let _ = daemon::remove_pid_file();
-        // Give filesystem time to sync
-        thread::sleep(Duration::from_millis(50));
-
         // Initially, daemon should not be running
         assert!(
             !daemon::is_running(),
@@ -37,21 +65,15 @@ fn test_daemon_pid_lifecycle() {
         // Write a test PID
         let test_pid = 99999; // Use a PID that's unlikely to exist
         daemon::write_pid(test_pid).expect("Should write PID successfully");
-        // Give filesystem time to sync
-        thread::sleep(Duration::from_millis(50));
-
         // The daemon won't actually be "running" since this is just a test PID
         // But we can verify the PID file operations work
-        let read_pid = daemon::get_pid();
         assert_eq!(
-            read_pid,
-            Some(test_pid),
-            "Should read back the same PID that was written"
+            std::fs::read_to_string(daemon::pid_file_path()).unwrap(),
+            test_pid.to_string()
         );
 
         // Clean up
         daemon::remove_pid_file().expect("Should remove PID file successfully");
-        thread::sleep(Duration::from_millis(50));
         assert_eq!(daemon::get_pid(), None, "PID should be None after cleanup");
     });
 }
@@ -84,18 +106,15 @@ fn test_multiple_pid_write_cycles() {
     with_test_vicaya_dir(|_| {
         // Clean up any existing PID file first
         let _ = daemon::remove_pid_file();
-        thread::sleep(Duration::from_millis(50));
 
         // Test multiple write/read cycles
         for i in 1..=5 {
             let test_pid = 10000 + i;
             daemon::write_pid(test_pid).expect("Should write PID");
-            thread::sleep(Duration::from_millis(50));
 
-            let read_pid = daemon::get_pid();
             assert_eq!(
-                read_pid,
-                Some(test_pid),
+                std::fs::read_to_string(daemon::pid_file_path()).unwrap(),
+                test_pid.to_string(),
                 "Should read back PID {} in cycle {}",
                 test_pid,
                 i
@@ -172,5 +191,18 @@ fn test_get_pid_corrupted_file() {
 
         // Clean up
         let _ = daemon::remove_pid_file();
+    });
+}
+
+#[test]
+fn invalid_pid_files_are_removed_without_a_socket() {
+    with_test_vicaya_dir(|dir| {
+        for claim in ["0", "-1", "not-a-number", "2147483647"] {
+            let path = dir.join("daemon.pid");
+            std::fs::write(&path, claim).unwrap();
+            assert!(daemon::stop_daemon().is_err());
+            assert!(!path.exists(), "stale PID file contained {claim}");
+            assert!(!daemon::is_running());
+        }
     });
 }

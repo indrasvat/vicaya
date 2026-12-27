@@ -113,9 +113,11 @@ fn main() -> Result<()> {
         warn!("Reconcile thread did not shut down cleanly: {:?}", e);
     }
 
+    // An IPC rebuild can still be finishing a snapshot write on its client thread.
+    let _rebuild_guard = rebuild_lock.lock().unwrap();
+
     // Best-effort cleanup.
     let _ = vicaya_core::daemon::remove_pid_file();
-    let _ = std::fs::remove_file(&socket_path);
 
     server_result
 }
@@ -241,9 +243,15 @@ fn start_reconcile_thread(
     let handle = std::thread::spawn(move || {
         if had_index && !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             // Initial reconcile: discover pre-existing files that won't emit watcher events.
-            if let Err(e) =
-                crate::ipc_server::full_rebuild_from_disk(&state, &journal_lock, &rebuild_lock)
-            {
+            if let Err(e) = crate::ipc_server::full_rebuild_from_disk(
+                &state,
+                &journal_lock,
+                &rebuild_lock,
+                &shutdown,
+            ) {
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 warn!("Initial reconcile failed: {}", e);
                 let mut state = state.write().unwrap();
                 state.reconciling = false;
@@ -271,9 +279,15 @@ fn start_reconcile_thread(
                 break;
             }
 
-            if let Err(e) =
-                crate::ipc_server::full_rebuild_from_disk(&state, &journal_lock, &rebuild_lock)
-            {
+            if let Err(e) = crate::ipc_server::full_rebuild_from_disk(
+                &state,
+                &journal_lock,
+                &rebuild_lock,
+                &shutdown,
+            ) {
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 warn!("Scheduled reconcile failed: {}", e);
                 let mut state = state.write().unwrap();
                 state.reconciling = false;

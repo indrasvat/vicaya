@@ -74,6 +74,9 @@ impl<'a> QueryEngine<'a> {
 
     /// Execute a search query.
     pub fn search(&self, query: &Query) -> Vec<SearchResult> {
+        if query.limit == 0 {
+            return Vec::new();
+        }
         let normalized = query.term.to_lowercase();
         let cwd = std::env::current_dir().ok();
         let context = QueryContext {
@@ -90,11 +93,14 @@ impl<'a> QueryEngine<'a> {
 
         // Extract trigrams and query the index
         let trigrams = Trigram::extract(&normalized);
+        let candidate_limit = if query.limit < INDEXED_QUERY_CANDIDATE_LIMIT {
+            INDEXED_QUERY_CANDIDATE_LIMIT
+        } else {
+            usize::MAX
+        };
         let candidates = if let Some(filter_scope) = context.filter_scope {
-            self.trigram_index.query_filtered_limited(
-                &trigrams,
-                INDEXED_QUERY_CANDIDATE_LIMIT,
-                |file_id| {
+            self.trigram_index
+                .query_filtered_limited(&trigrams, candidate_limit, |file_id| {
                     let Some(meta) = self.file_table.get(file_id) else {
                         return false;
                     };
@@ -102,21 +108,18 @@ impl<'a> QueryEngine<'a> {
                         return false;
                     };
                     Self::scope_contains(Path::new(path), filter_scope, context.cwd)
-                },
-            )
+                })
         } else {
-            self.trigram_index
-                .query_limited(&trigrams, INDEXED_QUERY_CANDIDATE_LIMIT)
+            self.trigram_index.query_limited(&trigrams, candidate_limit)
         };
 
-        let mut ranked: Vec<(SearchResult, RankFeatures)> = Vec::with_capacity(query.limit);
+        let mut ranked = Vec::new();
         for file_id in candidates {
             if let Some(result) = self.score_candidate(file_id, &normalized, &context) {
-                self.push_ranked_candidate(&mut ranked, result, query.limit);
+                ranked.push(result);
             }
         }
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, query.limit)
     }
 
     /// Execute a query against a pre-filtered set of file IDs.
@@ -247,27 +250,32 @@ impl<'a> QueryEngine<'a> {
         // assume the query won't match anything and stop (prevents hang on special chars)
         const MAX_EMPTY_SCAN: usize = 1000;
 
+        let sample = limit < SHORT_QUERY_MAX_SCAN;
         for (scanned, (file_id, _meta)) in self.file_table.iter().enumerate() {
             // Early termination for non-matching queries
-            if context.filter_scope.is_none() && ranked.is_empty() && scanned >= MAX_EMPTY_SCAN {
+            if sample
+                && context.filter_scope.is_none()
+                && ranked.is_empty()
+                && scanned >= MAX_EMPTY_SCAN
+            {
                 break;
             }
             // One- and two-character queries are inherently broad over large home
             // indexes. Keep them interactive by sampling enough candidates to rank
             // useful results without letting a single keystroke monopolize daemon IPC.
-            if scanned >= SHORT_QUERY_MAX_SCAN
-                || (ranked.len() >= limit && scanned >= SHORT_QUERY_MIN_SCAN_AFTER_LIMIT)
+            if sample
+                && (scanned >= SHORT_QUERY_MAX_SCAN
+                    || (ranked.len() >= limit && scanned >= SHORT_QUERY_MIN_SCAN_AFTER_LIMIT))
             {
                 break;
             }
 
             if let Some(result) = self.score_candidate(file_id, query, context) {
-                self.push_ranked_candidate(&mut ranked, result, limit);
+                ranked.push(result);
             }
         }
 
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, limit)
     }
 
     fn search_file_ids_normalized(
@@ -281,41 +289,26 @@ impl<'a> QueryEngine<'a> {
             return Vec::new();
         }
 
-        let mut ranked: Vec<(SearchResult, RankFeatures)> = Vec::with_capacity(limit);
+        let mut ranked = Vec::new();
         for &file_id in file_ids {
             if let Some(result) = self.score_candidate(file_id, query, context) {
-                self.push_ranked_candidate(&mut ranked, result, limit);
+                ranked.push(result);
             }
         }
 
-        self.sort_ranked_results(&mut ranked);
-        ranked.into_iter().map(|(r, _)| r).collect()
+        Self::rank_results(ranked, limit)
     }
 
-    fn sort_ranked_results(&self, ranked: &mut [(SearchResult, RankFeatures)]) {
-        ranked.sort_by(Self::compare_ranked);
-    }
-
-    fn push_ranked_candidate(
-        &self,
-        ranked: &mut Vec<(SearchResult, RankFeatures)>,
-        candidate: (SearchResult, RankFeatures),
+    fn rank_results(
+        mut ranked: Vec<(SearchResult, RankFeatures)>,
         limit: usize,
-    ) {
-        if ranked.len() < limit {
-            ranked.push(candidate);
-            return;
+    ) -> Vec<SearchResult> {
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, Self::compare_ranked);
+            ranked.truncate(limit);
         }
-
-        if let Some((worst_index, worst)) = ranked
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| Self::compare_ranked(a, b))
-        {
-            if Self::compare_ranked(&candidate, worst) == Ordering::Less {
-                ranked[worst_index] = candidate;
-            }
-        }
+        ranked.sort_by(Self::compare_ranked);
+        ranked.into_iter().map(|(result, _)| result).collect()
     }
 
     fn compare_ranked(
@@ -435,7 +428,7 @@ impl<'a> QueryEngine<'a> {
         let cwd = std::env::current_dir().ok();
         let cwd = cwd.as_deref();
 
-        let mut heap: BinaryHeap<Reverse<RecentCandidate>> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap = BinaryHeap::new();
 
         for (file_id, meta) in self.file_table.iter() {
             let Some(path) = self.string_arena.get(meta.path_offset, meta.path_len) else {
@@ -498,7 +491,7 @@ impl<'a> QueryEngine<'a> {
             return Vec::new();
         }
 
-        let mut heap: BinaryHeap<Reverse<RecentCandidate>> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap = BinaryHeap::new();
 
         for &file_id in file_ids {
             let Some(meta) = self.file_table.get(file_id) else {
@@ -669,6 +662,41 @@ impl PartialOrd for RecentCandidate {
 mod tests {
     use super::*;
     use crate::FileMeta;
+
+    #[test]
+    fn maximum_limit_returns_every_match_in_each_search_path() {
+        let mut files = FileTable::new();
+        let mut arena = StringArena::new();
+        let mut index = TrigramIndex::new();
+        let mut ids = Vec::new();
+        for name in ["application.rs", "app.txt"] {
+            let (path_offset, path_len) = arena.add(&format!("/repo/{name}"));
+            let (name_offset, name_len) = arena.add(name);
+            let id = files.insert(FileMeta {
+                path_offset,
+                path_len,
+                name_offset,
+                name_len,
+                size: 1,
+                mtime: 0,
+                dev: 0,
+                ino: 0,
+            });
+            index.add(id, name);
+            ids.push(id);
+        }
+        let engine = QueryEngine::new(&files, &arena, &index);
+        let query = Query {
+            term: "app".into(),
+            limit: usize::MAX,
+            scope: None,
+            filter_scope: None,
+        };
+        assert_eq!(engine.search(&query).len(), ids.len());
+        assert_eq!(engine.search_file_ids(&query, &ids).len(), ids.len());
+        assert_eq!(engine.recent_files(usize::MAX, None).len(), ids.len());
+        assert_eq!(engine.recent_file_ids(usize::MAX, &ids).len(), ids.len());
+    }
 
     #[test]
     fn test_query_engine() {
@@ -930,6 +958,14 @@ mod tests {
 
         assert_eq!(results.len(), 10);
         assert!(results.iter().all(|result| result.name == "RECORD"));
+
+        let all_results = engine.search(&Query {
+            term: "record".into(),
+            limit: usize::MAX,
+            scope: Some(PathBuf::from("/home/user")),
+            filter_scope: None,
+        });
+        assert_eq!(all_results.len(), 15_000);
     }
 
     #[test]

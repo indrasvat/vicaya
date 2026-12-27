@@ -288,6 +288,12 @@ impl SearchState {
         self.cursor_position += c.len_utf8();
     }
 
+    /// Insert a whole paste at the current byte boundary.
+    pub fn insert_text(&mut self, text: &str) {
+        self.query.insert_str(self.cursor_position, text);
+        self.cursor_position += text.len();
+    }
+
     /// Remove character before cursor
     pub fn delete_char(&mut self) {
         if self.cursor_position > 0 {

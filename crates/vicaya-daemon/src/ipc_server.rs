@@ -330,8 +330,8 @@ impl DaemonState {
 
     fn recent_file_ids(&self, limit: usize, scope: Option<&Path>) -> Option<Vec<FileId>> {
         let scope = scope.and_then(normalized_scope_parts);
-        let mut seen = std::collections::HashSet::with_capacity(limit.saturating_mul(2));
-        let mut ids = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
 
         for file_id in self
             .recent_updates
@@ -342,9 +342,6 @@ impl DaemonState {
         {
             if ids.len() == limit {
                 break;
-            }
-            if !seen.insert(file_id) {
-                continue;
             }
             let Some(meta) = self.snapshot.file_table.get(file_id) else {
                 continue;
@@ -361,7 +358,9 @@ impl DaemonState {
                 }
             }
 
-            ids.push(file_id);
+            if seen.insert(file_id) {
+                ids.push(file_id);
+            }
         }
 
         Some(ids)
@@ -1090,6 +1089,7 @@ pub fn full_rebuild_from_disk(
     state: &SharedState,
     journal_lock: &Arc<Mutex<()>>,
     rebuild_lock: &Arc<Mutex<()>>,
+    shutdown: &AtomicBool,
 ) -> Result<usize> {
     let _rebuild_guard = rebuild_lock.lock().unwrap();
 
@@ -1115,7 +1115,7 @@ pub fn full_rebuild_from_disk(
 
         info!("Starting full index rebuild from disk...");
         let scanner = Scanner::new(config.clone());
-        let snapshot = scanner.scan()?;
+        let snapshot = scanner.scan_until_cancelled(|| shutdown.load(Ordering::Relaxed))?;
         let files_indexed = snapshot.file_table.len();
 
         // Finalize without holding the shared state write lock for expensive work.
@@ -1168,7 +1168,6 @@ pub struct IpcServer {
 struct IpcHandler {
     state: SharedState,
     shutdown: Arc<AtomicBool>,
-    socket_path: PathBuf,
     journal_lock: Arc<Mutex<()>>,
     rebuild_lock: Arc<Mutex<()>>,
     smriti_persist_lock: Arc<Mutex<()>>,
@@ -1217,7 +1216,6 @@ impl IpcServer {
             handler: IpcHandler {
                 state,
                 shutdown,
-                socket_path: socket_path.to_path_buf(),
                 journal_lock,
                 rebuild_lock,
                 smriti_persist_lock: Arc::new(Mutex::new(())),
@@ -1278,9 +1276,14 @@ impl IpcHandler {
                     };
 
                     debug!("Received request: {:?}", request);
+                    let shutdown_requested = matches!(request, Request::Shutdown);
                     let response = self.handle_request(request);
                     self.send_response(&mut stream, &response);
 
+                    if shutdown_requested {
+                        info!("Shutdown requested");
+                        self.shutdown.store(true, Ordering::Relaxed);
+                    }
                     if self.shutdown.load(Ordering::Relaxed) {
                         return;
                     }
@@ -1431,7 +1434,12 @@ impl IpcHandler {
                     return Response::RebuildComplete { files_indexed };
                 }
 
-                match full_rebuild_from_disk(&self.state, &self.journal_lock, &self.rebuild_lock) {
+                match full_rebuild_from_disk(
+                    &self.state,
+                    &self.journal_lock,
+                    &self.rebuild_lock,
+                    &self.shutdown,
+                ) {
                     Ok(files_indexed) => Response::RebuildComplete { files_indexed },
                     Err(e) => Response::Error {
                         message: format!("Rebuild failed: {}", e),
@@ -1529,12 +1537,7 @@ impl IpcHandler {
                     },
                 }
             }
-            Request::Shutdown => {
-                info!("Shutdown requested");
-                self.shutdown.store(true, Ordering::Relaxed);
-                let _ = UnixStream::connect(&self.socket_path);
-                Response::Ok
-            }
+            Request::Shutdown => Response::Ok,
         }
     }
 
@@ -1875,9 +1878,13 @@ mod tests {
         state.write().unwrap().retirement_probe = Some(Arc::clone(&retirement_probe));
         let retired_before = retirement_probe.load(std::sync::atomic::Ordering::SeqCst);
 
-        let files_indexed =
-            full_rebuild_from_disk(&state, &Arc::new(Mutex::new(())), &Arc::new(Mutex::new(())))
-                .unwrap();
+        let files_indexed = full_rebuild_from_disk(
+            &state,
+            &Arc::new(Mutex::new(())),
+            &Arc::new(Mutex::new(())),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
 
         assert!(files_indexed >= 1);
         let state = state.read().unwrap();
@@ -1961,12 +1968,6 @@ mod tests {
             Response::RebuildComplete { files_indexed } => assert!(files_indexed >= 1),
             other => panic!("unexpected rebuild response: {other:?}"),
         }
-
-        assert!(matches!(
-            server.handle_request(Request::Shutdown),
-            Response::Ok
-        ));
-        assert!(shutdown.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -1,27 +1,24 @@
 //! Main application loop and event handling.
 
 use crate::state::{AppMode, AppState};
+use crate::terminal::{self, ShutdownSignals, TerminalGuard};
 use crate::ui;
 use crate::worker::{start_worker, WorkerCommand, WorkerEvent};
 use anyhow::Result;
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
     Frame, Terminal,
 };
-use std::io;
+use std::io::{self, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use vicaya_core::smriti::SmritiAction;
 
 /// Open a file in the user's preferred editor
-fn open_file_in_editor(path: &str) -> Result<()> {
-    use std::process::Command;
-
+fn open_file_in_editor(path: &str, signals: &ShutdownSignals) -> Result<()> {
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
         .unwrap_or_else(|_| {
@@ -33,26 +30,57 @@ fn open_file_in_editor(path: &str) -> Result<()> {
             }
         });
 
-    // Execute editor and wait for it to complete
-    Command::new(&editor)
-        .arg(path)
-        .status()
-        .map_err(|e| anyhow::anyhow!("Failed to open editor '{}': {}", editor, e))?;
+    signals.while_editing(|| {
+        let mut child = Command::new(&editor)
+            .arg(path)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Failed to open editor '{}': {}", editor, e))?;
+        while child.try_wait()?.is_none() {
+            signals.reraise_pending();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })
+}
 
-    Ok(())
+fn wait_for_clipboard(mut child: Child) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let reason = if terminal::interrupted() {
+            io::ErrorKind::Interrupted
+        } else if Instant::now() >= deadline {
+            io::ErrorKind::TimedOut
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        // This is our unreaped child. A process that exited since try_wait is
+        // reaped by wait too.
+        if let Err(err) = child.kill() {
+            if child.try_wait()?.is_none() {
+                return Err(err);
+            }
+        }
+        child.wait()?;
+        return Err(reason.into());
+    }
 }
 
 /// Run the TUI application
 pub fn run(startup_scope: Option<std::path::PathBuf>) -> Result<()> {
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    run_with(|| AppState::with_startup_scope(startup_scope))
+}
+
+fn run_with(make_app: impl FnOnce() -> AppState) -> Result<()> {
+    let signals = ShutdownSignals::install()?;
+    let guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
 
     // Create app state
-    let mut app = AppState::with_startup_scope(startup_scope);
+    let mut app = make_app();
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
     let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
@@ -61,17 +89,21 @@ pub fn run(startup_scope: Option<std::path::PathBuf>) -> Result<()> {
     // Run the main loop
     let res = run_app(&mut terminal, &mut app, cmd_tx.clone(), evt_rx);
 
+    drop(guard);
+    signals.reraise_pending();
     let _ = cmd_tx.send(WorkerCommand::Quit);
-    let _ = worker_handle.join();
-
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    while !worker_handle.is_finished() {
+        signals.reraise_pending();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    worker_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("vicaya background worker panicked"))?;
+    signals.reraise_pending();
+    anyhow::ensure!(
+        !terminal::worker_panicked(),
+        "vicaya background worker panicked"
+    );
 
     // Print path if requested (for terminal integration)
     if let Some(path) = app.print_on_exit {
@@ -80,7 +112,7 @@ pub fn run(startup_scope: Option<std::path::PathBuf>) -> Result<()> {
 
     // Open file in editor if requested
     if let Some(path) = app.open_in_editor {
-        open_file_in_editor(&path)?;
+        open_file_in_editor(&path, &signals)?;
     }
 
     if let Err(err) = res {
@@ -89,6 +121,10 @@ pub fn run(startup_scope: Option<std::path::PathBuf>) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "terminal_pty_tests.rs"]
+mod terminal_pty_tests;
 
 /// Main application loop
 fn run_app<B: ratatui::backend::Backend>(
@@ -119,7 +155,7 @@ fn run_app<B: ratatui::backend::Backend>(
         &mut last_search_sent_at,
     );
 
-    loop {
+    while !terminal::interrupted() {
         // Apply worker events
         while let Ok(evt) = evt_rx.try_recv() {
             match evt {
@@ -253,18 +289,27 @@ fn run_app<B: ratatui::backend::Backend>(
 
         // Handle events
         if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                handle_key_event(app, key.code, key.modifiers);
-                for event in app.smriti_events.drain(..) {
-                    let _ = cmd_tx.send(WorkerCommand::RecordSmriti {
-                        path: event.path,
-                        query: event.query,
-                        action: event.action,
-                    });
+            match event::read()? {
+                Event::Key(key) => {
+                    handle_key_event(app, key.code, key.modifiers);
+                    for event in app.smriti_events.drain(..) {
+                        let _ = cmd_tx.send(WorkerCommand::RecordSmriti {
+                            path: event.path,
+                            query: event.query,
+                            action: event.action,
+                        });
+                    }
+                    for path in app.smriti_forget_paths.drain(..) {
+                        let _ = cmd_tx.send(WorkerCommand::ForgetSmriti { path });
+                    }
                 }
-                for path in app.smriti_forget_paths.drain(..) {
-                    let _ = cmd_tx.send(WorkerCommand::ForgetSmriti { path });
+                Event::Paste(text) => {
+                    app.mode = AppMode::Search;
+                    app.search.focus = crate::state::FocusTarget::Input;
+                    let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                    app.search.insert_text(&text);
                 }
+                _ => {}
             }
         }
 
@@ -1088,32 +1133,18 @@ fn trigger_search(
 
 /// Copy path to clipboard
 fn copy_to_clipboard(path: &str, app: &mut AppState) {
-    use std::process::Command;
-
-    let result = if cfg!(target_os = "macos") {
+    let mut command = if cfg!(target_os = "macos") {
         Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(path.as_bytes())?;
-                }
-                child.wait()
-            })
     } else {
-        Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(path.as_bytes())?;
-                }
-                child.wait()
-            })
+        let mut command = Command::new("xclip");
+        command.args(["-selection", "clipboard"]);
+        command
     };
+    let result = command.stdin(Stdio::piped()).spawn().and_then(|mut child| {
+        let input = child.stdin.take().unwrap().write_all(path.as_bytes());
+        let wait = wait_for_clipboard(child);
+        input.and(wait)
+    });
 
     match result {
         Ok(_) => {

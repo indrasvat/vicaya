@@ -237,6 +237,7 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
     let cargo = repo.join("Cargo.toml");
     let target = repo.join("target").join("ignored.txt");
     write_file(&readme, "# demo\n");
+    write_file(&repo.join("README-notes.md"), "# notes\n");
     write_file(&cargo, "[package]\nname = \"demo\"\n");
     write_file(&target, "ignored\n");
     write_config(vicaya_dir.path(), corpus.path());
@@ -248,7 +249,6 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
         &["daemon", "status"],
     );
     assert!(status_before.contains("Daemon is not running"));
-
     let dry_run = run_vicaya(
         &vicaya_bin,
         vicaya_dir.path(),
@@ -260,6 +260,8 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
     let rebuild = run_vicaya(&vicaya_bin, vicaya_dir.path(), &daemon_bin, &["rebuild"]);
     assert!(rebuild.contains("Index rebuilt:"));
 
+    // A stale PID must not prevent the first search from starting the daemon.
+    write_file(&vicaya_dir.path().join("daemon.pid"), "0");
     let _guard = DaemonGuard {
         vicaya_bin: vicaya_bin.clone(),
         vicaya_dir: vicaya_dir.path().to_path_buf(),
@@ -274,14 +276,24 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
     );
     assert!(table.contains("RANK"));
     assert!(table.contains("Cargo.toml"));
+    let daemon_pid = wait_for_status_json(&vicaya_bin, vicaya_dir.path(), &daemon_bin)["daemon"]
+        ["pid"]
+        .as_i64()
+        .expect("status has the serving daemon's PID");
 
     let plain = run_vicaya(
         &vicaya_bin,
         vicaya_dir.path(),
         &daemon_bin,
-        &["search", "README", "--format=plain", "--limit=5"],
+        &[
+            "search",
+            "README",
+            "--format=plain",
+            &format!("--limit={}", usize::MAX),
+        ],
     );
     assert!(plain.lines().any(|line| line.ends_with("README.md")));
+    assert!(plain.lines().any(|line| line.ends_with("README-notes.md")));
 
     let json = run_vicaya(
         &vicaya_bin,
@@ -300,6 +312,7 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
 
     let status_json = wait_for_status_json(&vicaya_bin, vicaya_dir.path(), &daemon_bin);
     assert_eq!(status_json["daemon"]["running"], true);
+    assert_eq!(status_json["daemon"]["pid"], daemon_pid);
     assert!(status_json["index"]["files"].as_u64().unwrap() >= 2);
 
     let pretty_status = run_vicaya(&vicaya_bin, vicaya_dir.path(), &daemon_bin, &["status"]);
@@ -372,4 +385,15 @@ fn daemon_backed_status_metrics_rebuild_and_search_formats_work_together() {
     );
     assert!(bench_pretty.contains("Vicaya"));
     assert!(bench_pretty.contains("Runs: 2"));
+
+    // A live daemon can still be stopped when its advisory PID file is wrong.
+    write_file(&vicaya_dir.path().join("daemon.pid"), "not the daemon");
+    let stopped = run_vicaya(
+        &vicaya_bin,
+        vicaya_dir.path(),
+        &daemon_bin,
+        &["daemon", "stop"],
+    );
+    assert!(stopped.contains("Daemon stopped successfully"));
+    assert!(!vicaya_dir.path().join("daemon.sock").exists());
 }

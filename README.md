@@ -172,6 +172,11 @@ Note: `vicaya search` auto-starts the daemon if needed. If an existing on-disk i
 the daemon performs a background reconciliation on startup to catch missed filesystem changes.
 Run `vicaya status` to see whether reconciliation is in progress.
 
+`vicaya daemon stop` asks the daemon at the current state directory's socket to
+shut down. If it cannot verify a responding daemon, check `VICAYA_DIR` and retry.
+If the daemon is stuck, verify its process command and state directory before
+stopping it manually.
+
 ### TUI Usage
 
 The TUI connects to the same daemon and gives you instant, fuzzy-as-you-type results.
@@ -185,6 +190,7 @@ Highlights:
 - `Niyama` filters in `prashna`: `type:file|dir`, `ext:rs,md`, `path:src/`, `mtime:<7d`, `size:>10mb`
 - `Ctrl+K` opens direct `ksetra` path input; `Ctrl+P` opens `kriya-suchi` (action palette)
 - `Ctrl+O` toggles `purvadarshana`; `Tab` / `Shift+Tab` cycles focus (input/results/preview)
+- Paste inserts one edit in `prashna`, even from a result, the preview, or a dialog. Line breaks become spaces.
 - Preview: scroll with `j/k`, arrows, `PgUp/PgDn`, `Ctrl+U/Ctrl+D`, `g/G`; search with `/`, jump `n/N`, toggle line numbers `Ctrl+N`, clear `Ctrl+L`
 - Actions (in `phala`): `Enter/o` open in `$EDITOR` (or enter scope on dirs), `y` copy path, `p` print path and exit, `r` reveal in file manager
 - Smriti records accepted open/copy/reveal/print/scope actions locally and uses a bounded frecency boost for future matching searches
@@ -210,7 +216,7 @@ make daemon-stop
 By default, vicaya stores state under `~/Library/Application Support/vicaya`:
 
 - `config.toml` (configuration)
-- `daemon.sock` / `daemon.pid` (daemon IPC + lifecycle)
+- `daemon.sock` (daemon IPC and lifecycle) and `daemon.pid` (PID record for compatibility)
 - `index/index.bin` / `index/index.journal` (snapshot + incremental updates)
 - `smriti.json` (local usage memory for frecency ranking)
 
