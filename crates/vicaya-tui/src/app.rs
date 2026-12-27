@@ -11,14 +11,14 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     Frame, Terminal,
 };
-use std::io;
+use std::io::{self, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use vicaya_core::smriti::SmritiAction;
 
 /// Open a file in the user's preferred editor
 fn open_file_in_editor(path: &str) -> Result<()> {
-    use std::process::Command;
-
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
         .unwrap_or_else(|_| {
@@ -31,12 +31,38 @@ fn open_file_in_editor(path: &str) -> Result<()> {
         });
 
     // Execute editor and wait for it to complete
-    Command::new(&editor)
+    let child = Command::new(&editor)
         .arg(path)
-        .status()
+        .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to open editor '{}': {}", editor, e))?;
+    wait_for_helper(child, None)?;
 
     Ok(())
+}
+
+fn wait_for_helper(mut child: Child, deadline: Option<Instant>) -> io::Result<()> {
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let reason = if terminal::interrupted() {
+            io::ErrorKind::Interrupted
+        } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            io::ErrorKind::TimedOut
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        // This is our unreaped child. A process that exited since try_wait is
+        // reaped by wait too.
+        if let Err(err) = child.kill() {
+            if child.try_wait()?.is_none() {
+                return Err(err);
+            }
+        }
+        child.wait()?;
+        return Err(reason.into());
+    }
 }
 
 /// Run the TUI application
@@ -60,11 +86,20 @@ fn run_with(make_app: impl FnOnce() -> AppState) -> Result<()> {
     let res = run_app(&mut terminal, &mut app, cmd_tx.clone(), evt_rx);
 
     drop(guard);
-    signals.finish();
+    signals.reraise_pending();
     let _ = cmd_tx.send(WorkerCommand::Quit);
+    while !worker_handle.is_finished() {
+        signals.reraise_pending();
+        std::thread::sleep(Duration::from_millis(20));
+    }
     worker_handle
         .join()
         .map_err(|_| anyhow::anyhow!("vicaya background worker panicked"))?;
+    signals.reraise_pending();
+    anyhow::ensure!(
+        !terminal::worker_panicked(),
+        "vicaya background worker panicked"
+    );
 
     // Print path if requested (for terminal integration)
     if let Some(path) = app.print_on_exit {
@@ -73,7 +108,9 @@ fn run_with(make_app: impl FnOnce() -> AppState) -> Result<()> {
 
     // Open file in editor if requested
     if let Some(path) = app.open_in_editor {
-        open_file_in_editor(&path)?;
+        let result = open_file_in_editor(&path);
+        signals.reraise_pending();
+        result?;
     }
 
     if let Err(err) = res {
@@ -1094,32 +1131,18 @@ fn trigger_search(
 
 /// Copy path to clipboard
 fn copy_to_clipboard(path: &str, app: &mut AppState) {
-    use std::process::Command;
-
-    let result = if cfg!(target_os = "macos") {
+    let mut command = if cfg!(target_os = "macos") {
         Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(path.as_bytes())?;
-                }
-                child.wait()
-            })
     } else {
-        Command::new("xclip")
-            .args(["-selection", "clipboard"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(path.as_bytes())?;
-                }
-                child.wait()
-            })
+        let mut command = Command::new("xclip");
+        command.args(["-selection", "clipboard"]);
+        command
     };
+    let result = command.stdin(Stdio::piped()).spawn().and_then(|mut child| {
+        let input = child.stdin.take().unwrap().write_all(path.as_bytes());
+        let wait = wait_for_helper(child, Some(Instant::now() + Duration::from_secs(5)));
+        input.and(wait)
+    });
 
     match result {
         Ok(_) => {

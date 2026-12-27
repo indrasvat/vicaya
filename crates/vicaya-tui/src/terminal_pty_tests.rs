@@ -3,7 +3,7 @@ use crate::state::{Action, FocusTarget};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -24,6 +24,19 @@ fn pty_child() {
             panic!("isolated PTY panic");
         }
         let mut app = AppState::new();
+        if case == "worker panic" {
+            let _ = std::thread::spawn(|| panic!("background PTY panic")).join();
+            println!("last UI frame");
+            app.quit();
+        }
+        if case == "clipboard wait" {
+            copy_to_clipboard("fixture.txt", &mut app);
+            app.quit();
+        }
+        if case == "editor wait" {
+            app.open_in_editor = Some("fixture.txt".into());
+            app.quit();
+        }
         app.preview.is_visible = true;
         app.search.focus = match case.as_str() {
             "results" => FocusTarget::Results,
@@ -95,9 +108,29 @@ impl Pty {
         };
         let state = tempfile::tempdir_in("/tmp").unwrap();
         fs::write(state.path().join("fixture.txt"), "preview contents").unwrap();
-        let stand_in = "#!/bin/sh\nprintf '%s\n' \"$0\" >> actions\n";
+        let ordinary = "#!/bin/sh\nprintf '%s\n' \"$0\" >> actions\n";
+        let waiting = "#!/bin/sh\nprintf 'helper PID %s\n' \"$$\"\nread line < helper-fifo\n";
+        if case.ends_with(" wait") {
+            let fifo = std::ffi::CString::new(
+                state
+                    .path()
+                    .join("helper-fifo")
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            )
+            .unwrap();
+            // SAFETY: the NUL-terminated path is in this test's private state.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        }
         for tool in ["pbcopy", "xclip", "open", "xdg-open", "editor"] {
             let path = state.path().join(tool);
+            let stand_in = if (case == "clipboard wait" && matches!(tool, "pbcopy" | "xclip"))
+                || (case == "editor wait" && tool == "editor")
+            {
+                waiting
+            } else {
+                ordinary
+            };
             fs::write(&path, stand_in).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
@@ -241,6 +274,56 @@ fn panic_restores_the_pty_before_printing() {
     let output = String::from_utf8_lossy(&pty.output);
     assert!(output.find("\x1b[?1049l").unwrap() < output.find("isolated PTY panic").unwrap());
     assert_eq!(output.matches("\x1b[?1049l").count(), 1);
+}
+
+#[test]
+fn worker_panic_reports_after_the_last_frame_and_restore() {
+    let mut pty = Pty::spawn("worker panic");
+    pty.wait_exit();
+    pty.assert_restored();
+    let output = String::from_utf8_lossy(&pty.output);
+    let frame = output.find("last UI frame").unwrap();
+    let restored = output.find("\x1b[?1049l").unwrap();
+    let diagnostic = output.find("background PTY panic").unwrap();
+    assert!(frame < restored && restored < diagnostic, "{output:?}");
+}
+
+#[test]
+fn termination_interrupts_helper_waits_and_reaps_the_child() {
+    for case in ["clipboard wait", "editor wait"] {
+        let mut pty = Pty::spawn(case);
+        pty.wait_for(b"helper PID ");
+        let deadline = Instant::now() + BUDGET;
+        let _fifo = loop {
+            if let Ok(writer) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(pty.state.path().join("helper-fifo"))
+            {
+                break writer;
+            }
+            assert!(Instant::now() < deadline);
+            pty.read(Duration::from_millis(20));
+        };
+        pty.wait_for(b"\r\n");
+        let output = String::from_utf8_lossy(&pty.output);
+        let pid = output
+            .split("helper PID ")
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        pty.signal(libc::SIGTERM).unwrap();
+        assert_eq!(pty.wait_exit().signal(), Some(libc::SIGTERM), "{case}");
+        pty.assert_restored();
+        let status = Command::new("/bin/ps")
+            .args(["-p", &pid, "-o", "pid="])
+            .output()
+            .unwrap();
+        assert!(status.stdout.is_empty(), "{case}: helper still exists");
+    }
 }
 
 #[test]

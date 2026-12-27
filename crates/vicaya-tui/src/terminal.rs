@@ -6,16 +6,21 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io;
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, Ordering},
-    Once,
+    Mutex, Once,
 };
+use std::{cell::Cell, io};
 
 static HOOK: Once = Once::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANICKED: AtomicBool = AtomicBool::new(false);
+static WORKER_PANIC: Mutex<Option<String>> = Mutex::new(None);
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+thread_local! {
+    static UI_THREAD: Cell<bool> = const { Cell::new(false) };
+}
 
 pub struct TerminalGuard;
 
@@ -25,13 +30,22 @@ impl TerminalGuard {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
                 if ACTIVE.load(Ordering::Relaxed) {
-                    PANICKED.store(true, Ordering::Relaxed);
-                    restore();
+                    if UI_THREAD.get() {
+                        restore();
+                    } else {
+                        WORKER_PANIC
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| info.to_string());
+                        PANICKED.store(true, Ordering::Release);
+                        return;
+                    }
                 }
                 previous(info);
             }));
         });
         enable_raw_mode()?;
+        UI_THREAD.set(true);
         PANICKED.store(false, Ordering::Relaxed);
         ACTIVE.store(true, Ordering::Relaxed);
         let guard = Self;
@@ -58,11 +72,19 @@ fn restore() {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore();
+        UI_THREAD.set(false);
+        if let Some(message) = WORKER_PANIC.lock().unwrap().take() {
+            eprintln!("{message}");
+        }
     }
 }
 
 pub fn interrupted() -> bool {
-    SIGNAL.load(Ordering::Relaxed) != 0 || PANICKED.load(Ordering::Relaxed)
+    SIGNAL.load(Ordering::Relaxed) != 0 || worker_panicked()
+}
+
+pub fn worker_panicked() -> bool {
+    PANICKED.load(Ordering::Acquire)
 }
 
 pub struct ShutdownSignals(Vec<(libc::c_int, libc::sigaction)>);
@@ -97,8 +119,7 @@ impl ShutdownSignals {
         Ok(guard)
     }
 
-    pub fn finish(self) {
-        drop(self);
+    pub fn reraise_pending(&self) {
         let signal = SIGNAL.load(Ordering::Relaxed);
         if signal != 0 {
             // SAFETY: the recorded termination signal is valid. The terminal is
