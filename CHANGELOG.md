@@ -9,6 +9,13 @@
 
 * **smriti:** preserve base ranking tie-breakers and quarantine corrupt usage stores
 
+## [1.5.2](https://github.com/indrasvat/vicaya/compare/v1.5.1...v1.5.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* never signal another process, and survive long paths, signals, huge limits and pastes ([#58](https://github.com/indrasvat/vicaya/issues/58)) ([83e7de1](https://github.com/indrasvat/vicaya/commit/83e7de1a960248ebab2f5056152bb679dcbd887d)), closes [#54](https://github.com/indrasvat/vicaya/issues/54)
+
 ## [1.5.1](https://github.com/indrasvat/vicaya/compare/v1.5.0...v1.5.1) (2026-05-30)
 
 
