@@ -159,6 +159,22 @@ pub fn run(args: UpgradeArgs) -> Result<()> {
     if daemon_was_running && !args.no_restart_daemon {
         println!("{} Restarting daemon...", amber("!"));
         let pid = vicaya_core::daemon::start_daemon()?;
+        let expected = release.version.to_string();
+        match vicaya_core::daemon::status()? {
+            Some(vicaya_core::ipc::Response::Status { build, .. }) if build.version == expected => {
+            }
+            Some(vicaya_core::ipc::Response::Status { build, .. }) => {
+                return Err(Error::Other(format!(
+                    "Installed vicaya {expected}, but the daemon reports version {}. Run `vicaya daemon stop`, then start the installed daemon.",
+                    build.version
+                )));
+            }
+            _ => {
+                return Err(Error::Other(
+                    "The installed daemon did not answer after restart".into(),
+                ))
+            }
+        }
         println!("{} Daemon restarted (PID: {pid}).", green("✓"));
     } else if daemon_was_running {
         println!(
