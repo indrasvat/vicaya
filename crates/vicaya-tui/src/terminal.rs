@@ -47,18 +47,16 @@ impl TerminalGuard {
 
 fn restore() {
     let _ = disable_raw_mode();
-    let _ = execute!(
-        io::stdout(),
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen,
-        Show
-    );
+    let mut stdout = io::stdout().lock();
+    let _ = execute!(stdout, DisableBracketedPaste, DisableMouseCapture);
+    if ACTIVE.swap(false, Ordering::Relaxed) {
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+    let _ = execute!(stdout, Show);
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Relaxed);
         restore();
     }
 }

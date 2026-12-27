@@ -53,8 +53,8 @@ fn pty_child() {
 
 struct Pty {
     child: Child,
-    master: File,
-    _slave: File,
+    master: Option<File>,
+    slave: Option<File>,
     output: Vec<u8>,
     state: tempfile::TempDir,
 }
@@ -130,8 +130,8 @@ impl Pty {
         let child = command.spawn().unwrap();
         Self {
             child,
-            master,
-            _slave: slave,
+            master: Some(master),
+            slave: Some(slave),
             output: Vec::new(),
             state,
         }
@@ -139,14 +139,14 @@ impl Pty {
 
     fn read(&mut self, timeout: Duration) {
         let mut fd = libc::pollfd {
-            fd: self.master.as_raw_fd(),
+            fd: self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: the pollfd points at a live PTY master.
         if unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as i32) } > 0 {
             let mut buffer = [0; 8192];
-            while let Ok(n @ 1..) = self.master.read(&mut buffer) {
+            while let Ok(n @ 1..) = self.master.as_mut().unwrap().read(&mut buffer) {
                 self.output.extend_from_slice(&buffer[..n]);
             }
         }
@@ -211,7 +211,7 @@ impl Pty {
         unsafe {
             let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
             assert_eq!(
-                libc::tcgetattr(self.master.as_raw_fd(), mode.as_mut_ptr()),
+                libc::tcgetattr(self.master.as_ref().unwrap().as_raw_fd(), mode.as_mut_ptr()),
                 0
             );
             mode.assume_init().c_lflag & libc::ECHO != 0
@@ -240,6 +240,7 @@ fn panic_restores_the_pty_before_printing() {
     pty.assert_restored();
     let output = String::from_utf8_lossy(&pty.output);
     assert!(output.find("\x1b[?1049l").unwrap() < output.find("isolated PTY panic").unwrap());
+    assert_eq!(output.matches("\x1b[?1049l").count(), 1);
 }
 
 #[test]
@@ -252,6 +253,15 @@ fn signals_restore_the_pty() {
         assert_eq!(pty.wait_exit().signal(), Some(sig));
         pty.assert_restored();
     }
+}
+
+#[test]
+fn closing_the_terminal_exits_the_tui() {
+    let mut pty = Pty::spawn("results");
+    pty.wait_for(b"\x1b[?25l");
+    drop(pty.master.take());
+    drop(pty.slave.take());
+    assert_eq!(pty.wait_exit().signal(), Some(libc::SIGHUP));
 }
 
 #[test]
@@ -270,6 +280,8 @@ fn paste_is_a_single_search_edit_in_every_mode() {
         let mut pty = Pty::spawn(case);
         pty.wait_for(ALT_ENTER);
         pty.master
+            .as_mut()
+            .unwrap()
             .write_all(b"\x1b[200~yropq\r\njkm\x1b[201~")
             .unwrap();
         pty.wait_for(b"yropq jkm");
@@ -277,7 +289,7 @@ fn paste_is_a_single_search_edit_in_every_mode() {
             pty.contains(b"\x1b[?2004h"),
             "{case}: bracketed paste is off"
         );
-        pty.master.write_all(b"\x03").unwrap();
+        pty.master.as_mut().unwrap().write_all(b"\x03").unwrap();
         assert!(pty.wait_exit().success(), "{case}: paste ran an action");
         assert!(
             !pty.state.path().join("actions").exists(),

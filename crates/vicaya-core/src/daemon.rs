@@ -57,10 +57,11 @@ pub fn remove_pid_file() -> std::io::Result<()> {
 
 /// Start the daemon in the background.
 pub fn start_daemon() -> crate::Result<i32> {
-    if status()?.is_some() {
-        return Err(crate::Error::Config(
-            "Daemon is already running".to_string(),
-        ));
+    if let Some(Response::Status { pid, .. }) = status()? {
+        if pid > 0 {
+            return Ok(pid);
+        }
+        return Err(crate::Error::Config("Daemon is already running".into()));
     }
 
     // Find the vicaya-daemon binary
@@ -74,8 +75,7 @@ pub fn start_daemon() -> crate::Result<i32> {
         .process_group(0)
         .spawn()?;
 
-    wait_for_daemon_ready(&mut child)?;
-    Ok(child.id() as i32)
+    wait_for_daemon_ready(&mut child)
 }
 
 /// Stop the daemon gracefully.
@@ -84,7 +84,7 @@ pub fn stop_daemon() -> crate::Result<()> {
     let socket_before = fs::symlink_metadata(&socket_path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
-    let Some((mut connection, _)) = connect_for_status()? else {
+    let Some((mut connection, Response::Status { reconciling, .. })) = connect_for_status()? else {
         return Err(crate::Error::Config(
             "Daemon is not running. Run `vicaya daemon start` to start it.".into(),
         ));
@@ -103,7 +103,7 @@ pub fn stop_daemon() -> crate::Result<()> {
         return Err(unverified_daemon("Shutdown was not acknowledged"));
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(if reconciling { 60 } else { 10 });
     while Instant::now() < deadline {
         match fs::symlink_metadata(&socket_path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -114,7 +114,9 @@ pub fn stop_daemon() -> crate::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(unverified_daemon("Timed out waiting for daemon shutdown"))
+    Err(crate::Error::Ipc(
+        "The daemon accepted shutdown and is still finishing work. Wait and retry `vicaya daemon status`.".into(),
+    ))
 }
 
 fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
@@ -139,22 +141,27 @@ fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
     }
 }
 
-fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<()> {
+fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
-            return Err(crate::Error::Config("Daemon exited during startup".into()));
-        }
+        let exited = child.try_wait()?.is_some();
         // The daemon writes its PID file before entering the IPC serve loop.
         // Avoid the stale-file cleanup while this child is starting.
         if let Ok(mut stream) = UnixStream::connect(crate::ipc::socket_path()) {
             stream.set_read_timeout(Some(IPC_TIMEOUT))?;
             stream.set_write_timeout(Some(IPC_TIMEOUT))?;
-            if matches!(request(&mut stream, &Request::Status), Ok(Response::Status { pid, .. })
-                if pid == child.id() as i32 || pid == 0)
-            {
-                return Ok(());
+            if let Ok(Response::Status { pid, .. }) = request(&mut stream, &Request::Status) {
+                if pid > 0 {
+                    // Another concurrent start may have bound the socket first.
+                    return Ok(pid);
+                }
+                if !exited {
+                    return Ok(child.id() as i32);
+                }
             }
+        }
+        if exited {
+            return Err(crate::Error::Config("Daemon exited during startup".into()));
         }
         std::thread::sleep(Duration::from_millis(50));
     }

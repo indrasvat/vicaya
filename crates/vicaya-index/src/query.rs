@@ -958,6 +958,14 @@ mod tests {
 
         assert_eq!(results.len(), 10);
         assert!(results.iter().all(|result| result.name == "RECORD"));
+
+        let all_results = engine.search(&Query {
+            term: "record".into(),
+            limit: usize::MAX,
+            scope: Some(PathBuf::from("/home/user")),
+            filter_scope: None,
+        });
+        assert_eq!(all_results.len(), 15_000);
     }
 
     #[test]

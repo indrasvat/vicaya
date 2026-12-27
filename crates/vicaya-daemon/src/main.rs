@@ -113,6 +113,9 @@ fn main() -> Result<()> {
         warn!("Reconcile thread did not shut down cleanly: {:?}", e);
     }
 
+    // An IPC rebuild can still be finishing a snapshot write on its client thread.
+    let _rebuild_guard = rebuild_lock.lock().unwrap();
+
     // Best-effort cleanup.
     let _ = vicaya_core::daemon::remove_pid_file();
 

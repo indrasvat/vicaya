@@ -9,7 +9,8 @@ repository.workspace = true
 [dependencies]
 # TUI dependencies
 ratatui = "0.28"
-crossterm = "0.28"
+# The default event reader can spin after the controlling PTY hangs up.
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
 tui-input = "0.10"
 unicode-segmentation = "1"
 unicode-width = "0.1"
