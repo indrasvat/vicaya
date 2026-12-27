@@ -1,0 +1,287 @@
+use super::*;
+use crate::state::{Action, FocusTarget};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
+use std::time::{Duration, Instant};
+
+const CHILD_CASE: &str = "VICAYA_TEST_PTY_CASE";
+const BUDGET: Duration = Duration::from_secs(5);
+const ALT_ENTER: &[u8] = b"\x1b[?1049h";
+const ALT_LEAVE: &[u8] = b"\x1b[?1049l";
+const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
+
+#[test]
+fn pty_child() {
+    let Ok(case) = std::env::var(CHILD_CASE) else {
+        return;
+    };
+    run_with(|| {
+        if case == "panic" {
+            panic!("isolated PTY panic");
+        }
+        let mut app = AppState::new();
+        app.preview.is_visible = true;
+        app.search.focus = match case.as_str() {
+            "results" => FocusTarget::Results,
+            "preview" => FocusTarget::Preview,
+            _ => FocusTarget::Input,
+        };
+        app.mode = match case.as_str() {
+            "help" => AppMode::Help,
+            "drishti" => AppMode::DrishtiSwitcher,
+            "kriya" => AppMode::KriyaSuchi,
+            "preview search" => AppMode::PreviewSearch,
+            "ksetra" => AppMode::KsetraInput,
+            "confirm" => AppMode::Confirm(Action::Quit),
+            _ => AppMode::Search,
+        };
+        app.search.set_results(vec![vicaya_index::SearchResult {
+            path: "fixture.txt".into(),
+            name: "fixture.txt".into(),
+            score: 1.0,
+            size: 1,
+            mtime: 0,
+        }]);
+        app
+    })
+    .unwrap();
+}
+
+struct Pty {
+    child: Child,
+    master: File,
+    _slave: File,
+    output: Vec<u8>,
+    state: tempfile::TempDir,
+}
+
+impl Pty {
+    fn spawn(case: &str) -> Self {
+        let (mut master, mut slave) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty initializes the two owned descriptors on success.
+        let (master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut size
+                ),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            let master = File::from_raw_fd(master);
+            let slave = File::from_raw_fd(slave);
+            for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                0
+            );
+            (master, slave)
+        };
+        let state = tempfile::tempdir_in("/tmp").unwrap();
+        fs::write(state.path().join("fixture.txt"), "preview contents").unwrap();
+        let stand_in = "#!/bin/sh\nprintf '%s\n' \"$0\" >> actions\n";
+        for tool in ["pbcopy", "xclip", "open", "xdg-open", "editor"] {
+            let path = state.path().join(tool);
+            fs::write(&path, stand_in).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "app::terminal_pty_tests::pty_child",
+                "--nocapture",
+            ])
+            .env(CHILD_CASE, case)
+            .env("VICAYA_DIR", state.path())
+            .env("VICAYA_NO_UPDATE_CHECK", "1")
+            .env("PATH", state.path())
+            .env("EDITOR", state.path().join("editor"))
+            .env("TERM", "xterm-256color")
+            .current_dir(state.path())
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap());
+        // SAFETY: the child uses only async-signal-safe calls before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        Self {
+            child,
+            master,
+            _slave: slave,
+            output: Vec::new(),
+            state,
+        }
+    }
+
+    fn read(&mut self, timeout: Duration) {
+        let mut fd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pollfd points at a live PTY master.
+        if unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as i32) } > 0 {
+            let mut buffer = [0; 8192];
+            while let Ok(n @ 1..) = self.master.read(&mut buffer) {
+                self.output.extend_from_slice(&buffer[..n]);
+            }
+        }
+    }
+
+    fn contains(&self, bytes: &[u8]) -> bool {
+        self.output
+            .windows(bytes.len())
+            .any(|window| window == bytes)
+    }
+
+    fn wait_for(&mut self, bytes: &[u8]) {
+        let deadline = Instant::now() + BUDGET;
+        while !self.contains(bytes) {
+            self.read(Duration::from_millis(20));
+            assert!(
+                self.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "PTY did not show {:?}; output: {:?}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(&self.output[self.output.len().saturating_sub(500)..]),
+            );
+        }
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            self.read(Duration::from_millis(20));
+            if let Some(status) = self.child.try_wait().unwrap() {
+                self.read(Duration::ZERO);
+                return status;
+            }
+            assert!(Instant::now() < deadline, "PTY child did not exit");
+        }
+    }
+
+    fn signal(&mut self, sig: libc::c_int) {
+        let pid = self.child.id().to_string();
+        let identity = || {
+            Command::new("/bin/ps")
+                .args(["-ww", "-p", &pid, "-o", "lstart=", "-o", "command="])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let before = identity();
+        assert!(String::from_utf8_lossy(&before).contains("app::terminal_pty_tests::pty_child"));
+        assert_eq!(before, identity());
+        assert!(self.child.try_wait().unwrap().is_none());
+        // SAFETY: exclusively owned child, checked above and unreaped until after kill.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, sig) },
+            0
+        );
+    }
+
+    fn echo(&self) -> bool {
+        // macOS revokes the slave when its session leader exits; the master
+        // still exposes the terminal modes.
+        // SAFETY: tcgetattr writes to valid storage on success.
+        unsafe {
+            let mut mode = std::mem::MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(
+                libc::tcgetattr(self.master.as_raw_fd(), mode.as_mut_ptr()),
+                0
+            );
+            mode.assume_init().c_lflag & libc::ECHO != 0
+        }
+    }
+
+    fn assert_restored(&self) {
+        assert!(self.echo(), "PTY echo is still off");
+        assert!(self.contains(ALT_LEAVE), "alternate screen is still active");
+        assert!(self.contains(CURSOR_SHOW), "cursor is still hidden");
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.signal(libc::SIGKILL);
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn panic_restores_the_pty_before_printing() {
+    let mut pty = Pty::spawn("panic");
+    assert!(!pty.wait_exit().success());
+    pty.assert_restored();
+    let output = String::from_utf8_lossy(&pty.output);
+    assert!(output.find("\x1b[?1049l").unwrap() < output.find("isolated PTY panic").unwrap());
+}
+
+#[test]
+fn signals_restore_the_pty() {
+    for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        let mut pty = Pty::spawn("results");
+        pty.wait_for(b"\x1b[?25l");
+        assert!(!pty.echo(), "PTY never entered raw mode");
+        pty.signal(sig);
+        assert_eq!(pty.wait_exit().signal(), Some(sig));
+        pty.assert_restored();
+    }
+}
+
+#[test]
+fn paste_is_a_single_search_edit_in_every_mode() {
+    for case in [
+        "results",
+        "input",
+        "preview",
+        "help",
+        "drishti",
+        "kriya",
+        "preview search",
+        "ksetra",
+        "confirm",
+    ] {
+        let mut pty = Pty::spawn(case);
+        pty.wait_for(ALT_ENTER);
+        pty.master
+            .write_all(b"\x1b[200~yropq\r\njkm\x1b[201~")
+            .unwrap();
+        pty.wait_for(b"yropq jkm");
+        assert!(
+            pty.contains(b"\x1b[?2004h"),
+            "{case}: bracketed paste is off"
+        );
+        pty.master.write_all(b"\x03").unwrap();
+        assert!(pty.wait_exit().success(), "{case}: paste ran an action");
+        assert!(
+            !pty.state.path().join("actions").exists(),
+            "{case}: opened or copied a file"
+        );
+    }
+}

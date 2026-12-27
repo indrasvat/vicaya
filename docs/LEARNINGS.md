@@ -7,8 +7,8 @@ This document captures execution-time learnings that should be applied to every 
 - Always test with this branch's binaries, not whatever is already running on the machine.
 - Before any TUI or daemon automation:
   - rebuild `target/release` for `vicaya`, `vicaya-daemon`, and `vicaya-tui`
-  - stop resident `vicaya-daemon` and `vicaya-tui` processes
-  - restart the daemon from this checkout's `target/release/vicaya`
+  - set `VICAYA_DIR` to a private state directory and configure a fixture index root
+  - start the daemon from this checkout's `target/release/vicaya` with that state directory
 - Verify the binary under test with `./target/release/vicaya --version` and related `--version` calls. Capture the reported git revision when debugging automation drift.
 - When the final release is under test, make the automation select binaries from `~/.cargo/bin` (or another explicit binary root) instead of assuming `target/release`.
 
@@ -99,7 +99,7 @@ This document captures execution-time learnings that should be applied to every 
 - Before starting any later task in this issue batch:
   1. read this file
   2. rebuild the branch binaries
-  3. clean resident `vicaya` processes
+  3. isolate state and stop only test processes you started
   4. verify versions
   5. only then run iTerm2 automation
 - PR merge gate:

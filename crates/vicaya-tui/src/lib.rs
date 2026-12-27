@@ -4,6 +4,7 @@ pub mod app;
 pub mod client;
 mod kriya;
 pub mod state;
+mod terminal;
 pub mod ui;
 mod worker;
 

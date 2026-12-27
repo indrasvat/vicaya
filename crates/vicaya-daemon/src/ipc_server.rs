@@ -330,8 +330,8 @@ impl DaemonState {
 
     fn recent_file_ids(&self, limit: usize, scope: Option<&Path>) -> Option<Vec<FileId>> {
         let scope = scope.and_then(normalized_scope_parts);
-        let mut seen = std::collections::HashSet::with_capacity(limit.saturating_mul(2));
-        let mut ids = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
 
         for file_id in self
             .recent_updates
@@ -342,9 +342,6 @@ impl DaemonState {
         {
             if ids.len() == limit {
                 break;
-            }
-            if !seen.insert(file_id) {
-                continue;
             }
             let Some(meta) = self.snapshot.file_table.get(file_id) else {
                 continue;
@@ -361,7 +358,9 @@ impl DaemonState {
                 }
             }
 
-            ids.push(file_id);
+            if seen.insert(file_id) {
+                ids.push(file_id);
+            }
         }
 
         Some(ids)

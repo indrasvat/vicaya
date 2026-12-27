@@ -380,7 +380,7 @@ fn build_search_request(query: &str, limit: usize, scope: Option<&Path>) -> Resu
 
 fn search(query: &str, limit: usize, format: &str, scope: Option<&Path>) -> Result<()> {
     // Auto-start daemon if not running
-    if !vicaya_core::daemon::is_running() {
+    if vicaya_core::daemon::status()?.is_none() {
         if format == "json" {
             eprintln!("Daemon is not running. Starting daemon...");
         } else {
@@ -444,7 +444,7 @@ fn search(query: &str, limit: usize, format: &str, scope: Option<&Path>) -> Resu
 
 fn rebuild(dry_run: bool) -> Result<()> {
     // If daemon is running, rebuild via IPC so the in-memory snapshot is updated too.
-    if vicaya_core::daemon::is_running() {
+    if vicaya_core::daemon::status()?.is_some() {
         if let Ok(mut client) = IpcClient::connect() {
             let request = Request::Rebuild { dry_run };
             let response = client.request(&request)?;
@@ -785,7 +785,7 @@ fn status(format: &str) -> Result<()> {
 
 fn smriti_command(action: SmritiActionCli) -> Result<()> {
     let daemon_messages_to_stderr = smriti_daemon_messages_to_stderr(&action);
-    if !vicaya_core::daemon::is_running() {
+    if vicaya_core::daemon::status()?.is_none() {
         print_smriti_daemon_message(
             daemon_messages_to_stderr,
             "Daemon is not running. Starting daemon...",
@@ -912,7 +912,7 @@ fn daemon_command(action: DaemonAction) -> Result<()> {
         DaemonAction::Start => {
             println!("Starting vicaya daemon...");
 
-            if vicaya_core::daemon::is_running() {
+            if vicaya_core::daemon::status()?.is_some() {
                 println!("✓ Daemon is already running");
                 return Ok(());
             }
@@ -932,8 +932,8 @@ fn daemon_command(action: DaemonAction) -> Result<()> {
         DaemonAction::Stop => {
             println!("Stopping vicaya daemon...");
 
-            if !vicaya_core::daemon::is_running() {
-                println!("Daemon is not running");
+            if vicaya_core::daemon::status()?.is_none() {
+                println!("Daemon is not running. Run `vicaya daemon start` to start it.");
                 return Ok(());
             }
 
@@ -949,45 +949,40 @@ fn daemon_command(action: DaemonAction) -> Result<()> {
             }
         }
         DaemonAction::Status => {
-            if vicaya_core::daemon::is_running() {
-                let pid = vicaya_core::daemon::get_pid().unwrap_or(0);
-                println!("✓ Daemon is running (PID: {})", pid);
+            if let Some(Response::Status {
+                pid,
+                indexed_files,
+                trigram_count,
+                arena_size,
+                last_updated,
+                reconciling,
+                ..
+            }) = vicaya_core::daemon::status()?
+            {
+                println!("✓ Daemon is running");
                 println!("  Socket: {}", vicaya_core::ipc::socket_path().display());
                 println!(
                     "  PID file: {}",
                     vicaya_core::daemon::pid_file_path().display()
                 );
 
-                // Try to get detailed status from daemon
-                if let Ok(mut client) = IpcClient::connect() {
-                    let request = Request::Status;
-                    if let Ok(Response::Status {
-                        pid,
-                        indexed_files,
-                        trigram_count,
-                        arena_size,
-                        last_updated,
-                        reconciling,
-                        ..
-                    }) = client.request(&request)
-                    {
-                        println!("\nIndex Status:");
-                        println!("  PID: {}", pid);
-                        if reconciling {
-                            println!("  Reconciliation: running");
-                        }
-                        println!("  Files indexed: {}", indexed_files);
-                        println!("  Trigrams: {}", trigram_count);
-                        println!("  Arena size: {} bytes", arena_size);
-                        if last_updated > 0 {
-                            println!(
-                                "  Last updated: {}",
-                                chrono::DateTime::from_timestamp(last_updated, 0)
-                                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                    .unwrap_or_default()
-                            );
-                        }
-                    }
+                println!("\nIndex Status:");
+                if pid > 0 {
+                    println!("  PID: {}", pid);
+                }
+                if reconciling {
+                    println!("  Reconciliation: running");
+                }
+                println!("  Files indexed: {}", indexed_files);
+                println!("  Trigrams: {}", trigram_count);
+                println!("  Arena size: {} bytes", arena_size);
+                if last_updated > 0 {
+                    println!(
+                        "  Last updated: {}",
+                        chrono::DateTime::from_timestamp(last_updated, 0)
+                            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                            .unwrap_or_default()
+                    );
                 }
             } else {
                 println!("✗ Daemon is not running");

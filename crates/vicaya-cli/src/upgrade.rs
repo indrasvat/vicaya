@@ -124,8 +124,6 @@ pub fn run(args: UpgradeArgs) -> Result<()> {
         .install_dir
         .map(Ok)
         .unwrap_or_else(default_install_dir)?;
-    let daemon_was_running = vicaya_core::daemon::is_running();
-
     println!(
         "{} vicaya {} -> {}",
         label("Upgrading"),
@@ -144,6 +142,7 @@ pub fn run(args: UpgradeArgs) -> Result<()> {
     unpack_tarball(&bundle, unpacked.path())?;
     verify_bundle(unpacked.path())?;
 
+    let daemon_was_running = vicaya_core::daemon::status()?.is_some();
     if daemon_was_running {
         println!(
             "{} Stopping daemon before replacing binaries...",

@@ -505,13 +505,24 @@ Communication uses newline-delimited JSON over a Unix domain socket
 | `Ok` | — | Generic success (shutdown) |
 | `Error` | message | Error description |
 
+Requests are limited to 16 MiB per frame. CLI search responses may exceed
+that size. Search buffers grow with the candidates and matches found.
+
 ### Single-Instance Enforcement
 
 Before binding the socket, the daemon checks if an existing socket is
 connectable. If so, it exits with "Daemon already running". If the socket
 exists but is stale (not connectable), it removes it and binds fresh.
 
-The CLI also checks `daemon.pid` + signal 0 to verify liveness.
+The CLI uses `Status` at the current state directory's socket to check
+liveness and display the daemon-reported PID when available. A missing or
+refused socket allows stale PID file cleanup and a fresh auto-start. A socket
+that connects but fails to return valid status blocks start and upgrade.
+
+Stop verifies `Status` and requests `Shutdown` on the same connection, then
+waits for the socket to be unlinked. Using that connection avoids a race
+between checking a PID and signaling a reused PID. The PID file and existing
+`Status` and `Shutdown` messages retain their formats for mixed versions.
 
 ### Full Rebuild Process
 
@@ -619,6 +630,15 @@ a new event).
 │  └─────────────────┘                                 │
 └──────────────────────────────────────────────────────┘
 ```
+
+### Terminal Input and Cleanup
+
+Bracketed paste becomes one edit in the main query. The event loop replaces
+line breaks with spaces and focuses the main input, including when a dialog
+was open. A terminal guard restores raw mode, bracketed paste, mouse capture,
+the alternate screen, and the cursor. The panic hook restores before printing
+diagnostics. Signal handlers record termination for the event loop, which
+restores the terminal before re-raising the signal.
 
 ### Two-Layer Debouncing
 

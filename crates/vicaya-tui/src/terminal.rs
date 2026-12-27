@@ -1,0 +1,124 @@
+//! Restore the user's terminal before leaving the TUI.
+
+use crossterm::{
+    cursor::Show,
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use std::io;
+use std::sync::{
+    atomic::{AtomicBool, AtomicI32, Ordering},
+    Once,
+};
+
+static HOOK: Once = Once::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANICKED: AtomicBool = AtomicBool::new(false);
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+pub struct TerminalGuard;
+
+impl TerminalGuard {
+    pub fn enter() -> io::Result<Self> {
+        HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if ACTIVE.load(Ordering::Relaxed) {
+                    PANICKED.store(true, Ordering::Relaxed);
+                    restore();
+                }
+                previous(info);
+            }));
+        });
+        enable_raw_mode()?;
+        PANICKED.store(false, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Relaxed);
+        let guard = Self;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        Ok(guard)
+    }
+}
+
+fn restore() {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Relaxed);
+        restore();
+    }
+}
+
+pub fn interrupted() -> bool {
+    SIGNAL.load(Ordering::Relaxed) != 0 || PANICKED.load(Ordering::Relaxed)
+}
+
+pub struct ShutdownSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+extern "C" fn record_signal(signal: libc::c_int) {
+    let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+impl ShutdownSignals {
+    pub fn install() -> io::Result<Self> {
+        SIGNAL.store(0, Ordering::Relaxed);
+        let mut guard = Self(Vec::new());
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: all signals are valid; sigaction fills previous before it is read.
+            unsafe {
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut previous) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if previous.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = record_signal as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.0.push((signal, previous));
+            }
+        }
+        Ok(guard)
+    }
+
+    pub fn finish(self) {
+        drop(self);
+        let signal = SIGNAL.load(Ordering::Relaxed);
+        if signal != 0 {
+            // SAFETY: the recorded termination signal is valid. The terminal is
+            // already restored. Re-deliver to this process with its default action.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        }
+    }
+}
+
+impl Drop for ShutdownSignals {
+    fn drop(&mut self) {
+        for (signal, previous) in &self.0 {
+            // SAFETY: previous is the disposition returned by sigaction for signal.
+            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        }
+    }
+}

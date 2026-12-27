@@ -1,8 +1,15 @@
 //! Daemon lifecycle management utilities.
 
+use crate::ipc::{Request, Response};
 use std::fs;
+use std::io::{self, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Get the PID file path for the daemon.
 pub fn pid_file_path() -> PathBuf {
@@ -11,53 +18,20 @@ pub fn pid_file_path() -> PathBuf {
 
 /// Check if the daemon is currently running.
 pub fn is_running() -> bool {
-    let pid_file = pid_file_path();
-
-    if !pid_file.exists() {
-        return is_socket_connectable();
-    }
-
-    // Read PID from file
-    let pid = match fs::read_to_string(&pid_file) {
-        Ok(content) => match content.trim().parse::<i32>() {
-            Ok(pid) => pid,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-
-    // Check if process exists
-    #[cfg(unix)]
-    {
-        // Send signal 0 to check if process exists without killing it
-        let running = unsafe { libc::kill(pid, 0) == 0 };
-        if running {
-            return true;
-        }
-    }
-
-    // If PID file exists but process does not, consider it stale and fall back to socket check.
-    // If the socket isn't connectable either, remove the stale PID file.
-    let socket_ok = is_socket_connectable();
-    if !socket_ok {
-        let _ = remove_pid_file();
-    }
-    socket_ok
+    matches!(status(), Ok(Some(_)))
 }
 
 /// Get the PID of the running daemon, if any.
 pub fn get_pid() -> Option<i32> {
-    let pid_file = pid_file_path();
-
-    if !pid_file.exists() {
-        return None;
+    match status().ok().flatten()? {
+        Response::Status { pid, .. } if pid > 0 => Some(pid),
+        _ => None,
     }
+}
 
-    fs::read_to_string(&pid_file)
-        .ok()?
-        .trim()
-        .parse::<i32>()
-        .ok()
+/// Ask this state directory's socket for status. An unresponsive socket is an error.
+pub fn status() -> crate::Result<Option<Response>> {
+    Ok(connect_for_status()?.map(|(_, response)| response))
 }
 
 /// Write the daemon PID to the PID file.
@@ -75,18 +49,15 @@ pub fn write_pid(pid: i32) -> std::io::Result<()> {
 
 /// Remove the PID file.
 pub fn remove_pid_file() -> std::io::Result<()> {
-    let pid_file = pid_file_path();
-
-    if pid_file.exists() {
-        fs::remove_file(&pid_file)?;
+    match fs::remove_file(pid_file_path()) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-
-    Ok(())
 }
 
 /// Start the daemon in the background.
 pub fn start_daemon() -> crate::Result<i32> {
-    if is_running() {
+    if status()?.is_some() {
         return Err(crate::Error::Config(
             "Daemon is already running".to_string(),
         ));
@@ -95,182 +66,119 @@ pub fn start_daemon() -> crate::Result<i32> {
     // Find the vicaya-daemon binary
     let daemon_path = find_daemon_binary()?;
 
-    // Start daemon as a background process
-    #[cfg(unix)]
-    {
-        #[allow(unused_imports)]
-        use std::os::unix::process::CommandExt;
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new(&daemon_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
 
-        let child = Command::new(&daemon_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            // Daemonize: set process group
-            .process_group(0)
-            .spawn()
-            .map_err(crate::Error::Io)?;
-
-        let pid = child.id() as i32;
-
-        wait_for_daemon_ready(pid)?;
-
-        // Ensure PID file exists for consumers that rely on it.
-        if !pid_file_path().exists() {
-            write_pid(pid).map_err(crate::Error::Io)?;
-        }
-
-        Ok(pid)
-    }
-
-    #[cfg(not(unix))]
-    {
-        Err(crate::Error::Config(
-            "Daemon start not supported on this platform".to_string(),
-        ))
-    }
+    wait_for_daemon_ready(&mut child)?;
+    Ok(child.id() as i32)
 }
 
 /// Stop the daemon gracefully.
 pub fn stop_daemon() -> crate::Result<()> {
-    if !is_running() {
-        return Err(crate::Error::Config("Daemon is not running".to_string()));
+    let socket_path = crate::ipc::socket_path();
+    let socket_before = fs::symlink_metadata(&socket_path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    let Some((mut connection, _)) = connect_for_status()? else {
+        return Err(crate::Error::Config(
+            "Daemon is not running. Run `vicaya daemon start` to start it.".into(),
+        ));
+    };
+    let socket_after = fs::symlink_metadata(&socket_path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()));
+    if socket_before != socket_after {
+        return Err(unverified_daemon(
+            "Daemon socket changed during verification",
+        ));
+    }
+    // Send Shutdown on the same socket that answered Status. Neither a recycled
+    // PID nor a replacement socket can redirect this request.
+    if !matches!(request(&mut connection, &Request::Shutdown)?, Response::Ok) {
+        return Err(unverified_daemon("Shutdown was not acknowledged"));
     }
 
-    // Try a graceful shutdown via IPC first.
-    let _ = request_shutdown_via_ipc();
-
-    let pid = get_pid();
-
-    #[cfg(unix)]
-    {
-        // Wait for daemon to shut down (with timeout).
-        // Prefer PID-based checks if we have one; otherwise fall back to socket connectivity.
-        for _ in 0..50 {
-            if let Some(pid) = pid {
-                if unsafe { libc::kill(pid, 0) != 0 } {
-                    let _ = remove_pid_file();
-                    return Ok(());
-                }
-            } else if !is_socket_connectable() {
-                let _ = remove_pid_file();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match fs::symlink_metadata(&socket_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if socket_before.is_some_and(|before| before != (meta.dev(), meta.ino())) => {
                 return Ok(());
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            _ => {}
         }
-
-        // Fallback: force terminate if still running and we have a PID.
-        if let Some(pid) = pid {
-            unsafe {
-                if libc::kill(pid, libc::SIGTERM) != 0 {
-                    return Err(crate::Error::Config(
-                        "Failed to send termination signal to daemon".to_string(),
-                    ));
-                }
-            }
-        }
-
-        for _ in 0..50 {
-            if !is_running() {
-                let _ = remove_pid_file();
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-
-        Err(crate::Error::Config("Daemon did not shut down".to_string()))
+        std::thread::sleep(Duration::from_millis(50));
     }
+    Err(unverified_daemon("Timed out waiting for daemon shutdown"))
+}
 
-    #[cfg(not(unix))]
-    {
-        Err(crate::Error::Config(
-            "Daemon stop not supported on this platform".to_string(),
-        ))
+fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
+    let mut stream = match UnixStream::connect(crate::ipc::socket_path()) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            remove_pid_file()?;
+            return Ok(None);
+        }
+        Err(err) => return Err(unverified_daemon(err)),
+    };
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_TIMEOUT))?;
+    match request(&mut stream, &Request::Status)? {
+        response @ Response::Status { .. } => Ok(Some((stream, response))),
+        _ => Err(unverified_daemon("Socket did not return vicaya status")),
     }
 }
 
-fn is_socket_connectable() -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        UnixStream::connect(crate::ipc::socket_path()).is_ok()
-    }
-
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn wait_for_daemon_ready(pid: i32) -> crate::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        use std::time::{Duration, Instant};
-
-        // Startup can be dominated by loading a large on-disk index snapshot, so
-        // allow a generous timeout before declaring failure.
-        //
-        // Note: readiness is defined as "the IPC socket is connectable".
-        let deadline = Instant::now() + Duration::from_secs(30);
-
-        while Instant::now() < deadline {
-            // If the process died, bail early.
-            if unsafe { libc::kill(pid, 0) != 0 } {
-                return Err(crate::Error::Config(
-                    "Daemon exited during startup".to_string(),
-                ));
-            }
-
-            if UnixStream::connect(crate::ipc::socket_path()).is_ok() {
+fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Err(crate::Error::Config("Daemon exited during startup".into()));
+        }
+        // The daemon writes its PID file before entering the IPC serve loop.
+        // Avoid the stale-file cleanup while this child is starting.
+        if let Ok(mut stream) = UnixStream::connect(crate::ipc::socket_path()) {
+            stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+            stream.set_write_timeout(Some(IPC_TIMEOUT))?;
+            if matches!(request(&mut stream, &Request::Status), Ok(Response::Status { pid, .. })
+                if pid == child.id() as i32 || pid == 0)
+            {
                 return Ok(());
             }
-
-            std::thread::sleep(Duration::from_millis(50));
         }
-
-        Err(crate::Error::Config(
-            "Timed out waiting for daemon to become ready".to_string(),
-        ))
+        std::thread::sleep(Duration::from_millis(50));
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        Err(crate::Error::Config(
-            "Daemon start not supported on this platform".to_string(),
-        ))
-    }
+    Err(crate::Error::Config(
+        "Timed out waiting for daemon to become ready".into(),
+    ))
 }
 
-fn request_shutdown_via_ipc() -> crate::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::{BufReader, Write};
-        use std::os::unix::net::UnixStream;
+fn request(stream: &mut UnixStream, request: &Request) -> crate::Result<Response> {
+    let mut line = request.to_json().map_err(unverified_daemon)?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(unverified_daemon)?;
+    let response = crate::ipc::read_message(&mut BufReader::new(stream))
+        .map_err(unverified_daemon)?
+        .ok_or_else(|| unverified_daemon("Socket closed before replying"))?;
+    Response::from_json(&response).map_err(unverified_daemon)
+}
 
-        let mut stream = UnixStream::connect(crate::ipc::socket_path())
-            .map_err(|e| crate::Error::Ipc(format!("Failed to connect to daemon: {}", e)))?;
-
-        let mut request_json = crate::ipc::Request::Shutdown
-            .to_json()
-            .map_err(|e| crate::Error::Ipc(format!("Failed to serialize request: {}", e)))?;
-        request_json.push('\n');
-
-        stream
-            .write_all(request_json.as_bytes())
-            .map_err(|e| crate::Error::Ipc(format!("Failed to send request: {}", e)))?;
-
-        let mut reader = BufReader::new(stream);
-        let _ = crate::ipc::read_message(&mut reader);
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        Err(crate::Error::Config(
-            "Daemon stop not supported on this platform".to_string(),
-        ))
-    }
+fn unverified_daemon(reason: impl std::fmt::Display) -> crate::Error {
+    crate::Error::Ipc(format!(
+        "{reason}. Check the daemon for this state directory and retry. If it is stuck, verify its command and state directory before stopping it manually. Do not use daemon.pid to identify it."
+    ))
 }
 
 /// Find the vicaya-daemon binary.
@@ -349,8 +257,10 @@ mod tests {
             let test_pid = 12345;
             write_pid(test_pid).unwrap();
 
-            let read_pid = get_pid();
-            assert_eq!(read_pid, Some(test_pid));
+            assert_eq!(
+                fs::read_to_string(pid_file_path()).unwrap(),
+                test_pid.to_string()
+            );
 
             // Cleanup
             remove_pid_file().unwrap();

@@ -9,6 +9,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem},
     Frame,
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
 enum RenderRow {
@@ -217,21 +219,69 @@ fn extension_group_label(result: &vicaya_index::SearchResult) -> String {
 }
 
 /// Truncate path intelligently for display.
-fn truncate_path(path: &str, max_len: usize, show_full: bool) -> String {
-    if show_full || path.len() <= max_len {
+fn truncate_path(path: &str, width: usize, show_full: bool) -> String {
+    if show_full || path.width() <= width {
         return path.to_string();
     }
 
-    let start_len = max_len / 2;
-    let end_len = max_len - start_len - 3; // Reserve 3 chars for "..."
+    let dots = "...";
+    let Some(available) = width.checked_sub(dots.len()) else {
+        return dots[..width].to_string();
+    };
+    let mut left = available / 2;
+    let mut prefix_end = 0;
+    for grapheme in path.graphemes(true) {
+        let Some(remaining) = left.checked_sub(grapheme.width()) else {
+            break;
+        };
+        left = remaining;
+        prefix_end += grapheme.len();
+    }
+    let mut right = available - available / 2 + left;
+    let mut suffix_start = path.len();
+    for grapheme in path[prefix_end..].graphemes(true).rev() {
+        let Some(remaining) = right.checked_sub(grapheme.width()) else {
+            break;
+        };
+        right = remaining;
+        suffix_start -= grapheme.len();
+    }
+    format!("{}{dots}{}", &path[..prefix_end], &path[suffix_start..])
+}
 
-    if path.len() > max_len {
-        format!(
-            "{}...{}",
-            &path[..start_len],
-            &path[path.len().saturating_sub(end_len)..]
-        )
-    } else {
-        path.to_string()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn long_unicode_paths_render_at_every_width() {
+        let mut app = AppState::with_startup_scope(None);
+        let directories = [
+            "देवनागरीपरीक्षण".repeat(16),
+            "漢字仮名交じり文".repeat(16),
+            "👩‍💻🙂".repeat(32),
+        ];
+        app.search.set_results(
+            directories
+                .iter()
+                .map(|dir| vicaya_index::SearchResult {
+                    name: "note.txt".into(),
+                    path: format!("/{dir}/note.txt"),
+                    score: 1.0,
+                    size: 0,
+                    mtime: 0,
+                })
+                .collect(),
+        );
+
+        for width in 20..=200 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            terminal.draw(|f| render(f, f.area(), &mut app)).unwrap();
+            for dir in &directories {
+                assert!(truncate_path(dir, width as usize, false).width() <= width as usize);
+            }
+        }
     }
 }
