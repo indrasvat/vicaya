@@ -9,6 +9,13 @@
 
 * **smriti:** preserve base ranking tie-breakers and quarantine corrupt usage stores
 
+## [1.5.3](https://github.com/indrasvat/vicaya/compare/v1.5.2...v1.5.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* keep the live file index consistent ([#61](https://github.com/indrasvat/vicaya/issues/61)) ([432fcbb](https://github.com/indrasvat/vicaya/commit/432fcbb845d49195f1e65b603a2269247c05f71a)), closes [#55](https://github.com/indrasvat/vicaya/issues/55)
+
 ## [1.5.2](https://github.com/indrasvat/vicaya/compare/v1.5.1...v1.5.2) (2026-12-27)
 
 
