@@ -1,7 +1,7 @@
 //! Daemon lifecycle management utilities.
 
 use crate::ipc::{Request, Response};
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
@@ -10,6 +10,24 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Hold the exclusive state-directory lock for the lifetime of an index writer.
+/// The lock file must stay at the same path even after its owner exits.
+pub fn try_claim_index() -> io::Result<Option<File>> {
+    let directory = crate::paths::vicaya_dir();
+    fs::create_dir_all(&directory)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("daemon.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
 
 /// Get the PID file path for the daemon.
 pub fn pid_file_path() -> PathBuf {
@@ -128,6 +146,7 @@ fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
+            let _idle = try_claim_index()?.ok_or_else(starting)?;
             remove_pid_file()?;
             return Ok(None);
         }
@@ -150,8 +169,16 @@ fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<i32> {
         if let Ok(mut stream) = UnixStream::connect(crate::ipc::socket_path()) {
             stream.set_read_timeout(Some(IPC_TIMEOUT))?;
             stream.set_write_timeout(Some(IPC_TIMEOUT))?;
-            if let Ok(Response::Status { pid, .. }) = request(&mut stream, &Request::Status) {
+            if let Ok(Response::Status {
+                pid,
+                startup_notice,
+                ..
+            }) = request(&mut stream, &Request::Status)
+            {
                 if pid > 0 {
+                    if let Some(notice) = startup_notice {
+                        eprintln!("{notice}");
+                    }
                     // Another concurrent start may have bound the socket first.
                     return Ok(pid);
                 }
@@ -160,14 +187,18 @@ fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<i32> {
                 }
             }
         }
-        if exited {
+        if exited && try_claim_index()?.is_some() {
             return Err(crate::Error::Config("Daemon exited during startup".into()));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(crate::Error::Config(
-        "Timed out waiting for daemon to become ready".into(),
-    ))
+    Err(starting())
+}
+
+fn starting() -> crate::Error {
+    crate::Error::Config(
+        "The index is busy. The daemon may still be starting or an offline rebuild may be running. Wait and retry.".into(),
+    )
 }
 
 fn request(stream: &mut UnixStream, request: &Request) -> crate::Result<Response> {

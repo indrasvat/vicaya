@@ -468,8 +468,20 @@ fn rebuild(dry_run: bool) -> Result<()> {
                 }
             }
         }
+        return Err(vicaya_core::Error::Ipc(
+            "Daemon stopped before the rebuild request. Retry the rebuild.".into(),
+        ));
     }
 
+    let _owner = if dry_run {
+        None
+    } else {
+        Some(vicaya_core::daemon::try_claim_index()?.ok_or_else(|| {
+            vicaya_core::Error::Config(
+                "Index already owned by another process. Retry the rebuild.".into(),
+            )
+        })?)
+    };
     let config = load_config()?;
     config.ensure_index_dir()?;
 
@@ -507,6 +519,7 @@ fn status(format: &str) -> Result<()> {
             state_allocated_bytes,
             last_updated,
             reconciling,
+            ..
         } => {
             if format == "json" {
                 // JSON output

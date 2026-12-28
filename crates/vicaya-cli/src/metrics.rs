@@ -302,6 +302,7 @@ fn collect_snapshot(mode: SnapshotMode, ctx: &SnapshotContext) -> Result<Metrics
                     state_allocated_bytes,
                     last_updated,
                     reconciling,
+                    ..
                 }) => {
                     daemon_build = Some(build);
                     if pid.is_none() && status_pid > 0 {

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+clap = { workspace = true }
 vicaya-core = { path = "../vicaya-core" }
 vicaya-index = { path = "../vicaya-index" }
 vicaya-scanner = { path = "../vicaya-scanner" }

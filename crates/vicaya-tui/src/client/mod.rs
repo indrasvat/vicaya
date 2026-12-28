@@ -114,6 +114,7 @@ impl IpcClient {
                 state_allocated_bytes: _,
                 last_updated,
                 reconciling,
+                ..
             } => Ok(DaemonStatus {
                 build,
                 indexed_files,
@@ -422,6 +423,7 @@ mod tests {
             state_allocated_bytes: 16384,
             last_updated: 1_700_000_000,
             reconciling: true,
+            startup_notice: None,
         };
         let handle = response_server(dir.path(), status_response);
         let mut client = IpcClient::new();
@@ -460,6 +462,7 @@ mod tests {
                 state_allocated_bytes: 16384,
                 last_updated: 1_700_000_000,
                 reconciling: false,
+                startup_notice: None,
             },
         );
 

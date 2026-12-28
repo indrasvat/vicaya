@@ -38,6 +38,7 @@ pub struct DaemonState {
     pub inode_to_id: std::collections::HashMap<(u64, u64), FileId>,
     pub last_updated: i64,
     pub reconciling: bool,
+    pub startup_notice: Option<String>,
     #[cfg(test)]
     retirement_probe: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -175,6 +176,7 @@ impl DaemonState {
             inode_to_id,
             last_updated,
             reconciling: false,
+            startup_notice: None,
             #[cfg(test)]
             retirement_probe: None,
         }
@@ -1414,6 +1416,7 @@ impl IpcHandler {
                     state_allocated_bytes: state.estimated_state_allocated_bytes(),
                     last_updated: state.last_updated,
                     reconciling: state.reconciling,
+                    startup_notice: state.startup_notice.clone(),
                 }
             }
             Request::Rebuild { dry_run } => {

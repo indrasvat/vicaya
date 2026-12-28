@@ -16,6 +16,5 @@ walkdir = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 bincode = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }
+crc32fast = "1.5"

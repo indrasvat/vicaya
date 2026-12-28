@@ -2,6 +2,7 @@
 
 mod ipc_server;
 
+use clap::Parser;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,10 +17,16 @@ use crate::ipc_server::{
 
 const WATCHER_APPLY_CHUNK_SIZE: usize = 256;
 
-fn main() -> Result<()> {
-    vicaya_core::logging::init();
+#[derive(Parser)]
+#[command(about = "Run the vicaya indexing daemon", disable_version_flag = true)]
+struct Args {
+    /// Print the daemon version.
+    #[arg(short = 'V', long)]
+    version: bool,
+}
 
-    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+fn main() -> Result<()> {
+    if Args::parse().version {
         println!(
             "{}",
             vicaya_core::build_info::BUILD_INFO.version_line("vicaya-daemon")
@@ -27,6 +34,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let _owner = vicaya_core::daemon::try_claim_index()?.ok_or_else(|| {
+        vicaya_core::Error::Config("Index already owned by another process".into())
+    })?;
+    vicaya_core::logging::init();
     info!("vicaya daemon starting...");
 
     // Load or create default config
@@ -37,26 +48,32 @@ fn main() -> Result<()> {
     let journal_file = config.index_path.join("index.journal");
 
     // Check if index exists, otherwise build it
-    let had_index = index_file.exists();
-    let snapshot = if had_index {
-        info!("Loading existing index...");
-        IndexSnapshot::load(&index_file)?
-    } else {
-        info!("Building new index...");
-        let scanner = Scanner::new(config.clone());
-        let snapshot = scanner.scan()?;
-        snapshot.save(&index_file)?;
-        snapshot
+    let mut startup_notice = None;
+    let (snapshot, had_index) = match IndexSnapshot::load(&index_file) {
+        Ok(snapshot) => (snapshot, true),
+        Err(error) => {
+            if !matches!(&error, vicaya_core::Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
+            {
+                let notice = format!("Index was damaged or incompatible; rebuilding ({error})");
+                eprintln!("{notice}");
+                startup_notice = Some(notice);
+            }
+            let snapshot = Scanner::new(config.clone()).scan()?;
+            snapshot.save(&index_file)?;
+            (snapshot, false)
+        }
     };
 
     info!("Index ready: {} files indexed", snapshot.file_table.len());
 
-    let state: SharedState = Arc::new(RwLock::new(DaemonState::new(
+    let mut initial_state = DaemonState::new(
         config.clone(),
         index_file.clone(),
         journal_file.clone(),
         snapshot,
-    )));
+    );
+    initial_state.startup_notice = startup_notice;
+    let state: SharedState = Arc::new(RwLock::new(initial_state));
 
     // Fresh scans are authoritative. Existing snapshots become live immediately;
     // startup reconcile catches downtime changes and truncates any stale journal

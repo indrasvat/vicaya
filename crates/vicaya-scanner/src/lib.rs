@@ -301,34 +301,81 @@ pub struct IndexSnapshot {
     pub trigram_index: TrigramIndex,
 }
 
+const SNAPSHOT_MAGIC: &[u8; 8] = b"VICAYA\0\0";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_LEN: u64 = 16;
+
 impl IndexSnapshot {
-    /// Save the snapshot to disk.
+    /// Publish a complete, checksummed snapshot by atomically replacing the cache file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::{BufWriter, Write};
+        use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 
-        let file = std::fs::File::create(path)?;
-        let mut writer = BufWriter::new(file);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".vicaya-snapshot-")
+            .tempfile_in(parent)?;
+        let file = temp.as_file_mut();
+        {
+            let mut writer = BufWriter::new(&mut *file);
+            writer.write_all(SNAPSHOT_MAGIC)?;
+            writer.write_all(&SNAPSHOT_VERSION.to_le_bytes())?;
+            writer.write_all(&0u32.to_le_bytes())?;
+            bincode::serialize_into(
+                &mut writer,
+                &(&self.file_table, &self.string_arena, &self.trigram_index),
+            )
+            .map_err(|e| vicaya_core::Error::Serialization(e.to_string()))?;
+            writer.flush()?;
+        }
 
-        bincode::serialize_into(
-            &mut writer,
-            &(&self.file_table, &self.string_arena, &self.trigram_index),
-        )
-        .map_err(|e| vicaya_core::Error::Serialization(e.to_string()))?;
+        file.seek(SeekFrom::Start(SNAPSHOT_HEADER_LEN))?;
+        let checksum = snapshot_checksum(BufReader::new(&mut *file))?;
+        file.seek(SeekFrom::Start(SNAPSHOT_HEADER_LEN - 4))?;
+        file.write_all(&checksum.to_le_bytes())?;
+        file.sync_all()?;
+        temp.persist(path).map_err(|e| e.error)?;
+        std::fs::File::open(parent)?.sync_all()?;
 
-        writer.flush()?;
         info!("Index snapshot saved to {}", path.display());
         Ok(())
     }
 
-    /// Load a snapshot from disk.
+    /// Validate the format and checksum before decoding the snapshot.
     pub fn load(path: &Path) -> Result<Self> {
-        use std::io::BufReader;
+        use std::io::{BufReader, Read, Seek, SeekFrom};
 
-        let file = std::fs::File::open(path)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(std::fs::File::open(path)?);
+        let mut header = [0; SNAPSHOT_HEADER_LEN as usize];
+        reader.read_exact(&mut header)?;
+        if &header[..8] != SNAPSHOT_MAGIC {
+            return Err(vicaya_core::Error::Serialization(
+                "Unrecognized snapshot format; this may be an index from an older version".into(),
+            ));
+        }
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if version != SNAPSHOT_VERSION {
+            return Err(vicaya_core::Error::Serialization(format!(
+                "Unsupported snapshot format version {version} (expected {SNAPSHOT_VERSION})"
+            )));
+        }
+        let expected = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        if snapshot_checksum(&mut reader)? != expected {
+            return Err(vicaya_core::Error::Serialization(
+                "Snapshot checksum mismatch".into(),
+            ));
+        }
+        reader.seek(SeekFrom::Start(SNAPSHOT_HEADER_LEN))?;
 
-        let (file_table, string_arena, trigram_index) = bincode::deserialize_from(reader)
+        let (file_table, string_arena, trigram_index) = bincode::deserialize_from(&mut reader)
             .map_err(|e| vicaya_core::Error::Serialization(e.to_string()))?;
+        if reader.read(&mut [0])? != 0 {
+            return Err(vicaya_core::Error::Serialization(
+                "Trailing snapshot data".into(),
+            ));
+        }
 
         info!("Index snapshot loaded from {}", path.display());
         Ok(Self {
@@ -336,6 +383,18 @@ impl IndexSnapshot {
             string_arena,
             trigram_index,
         })
+    }
+}
+
+fn snapshot_checksum(mut reader: impl std::io::Read) -> std::io::Result<u32> {
+    let mut checksum = crc32fast::Hasher::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(checksum.finalize());
+        }
+        checksum.update(&buffer[..count]);
     }
 }
 
@@ -379,6 +438,54 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    #[test]
+    fn snapshot_rejects_legacy_short_corrupt_and_incompatible_files() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = cache.path().join("index.bin");
+        std::fs::write(root.path().join("needle"), "").unwrap();
+        let snapshot = Scanner::new(test_config(root.path(), true)).scan().unwrap();
+        snapshot.save(&path).unwrap();
+        let valid = std::fs::read(&path).unwrap();
+
+        // A writer that died before the rename can leave bytes beside the active cache.
+        std::fs::write(
+            cache.path().join(".vicaya-snapshot-abandoned"),
+            &valid[..20],
+        )
+        .unwrap();
+        let loaded = IndexSnapshot::load(&path).unwrap();
+        assert_eq!(indexed_names(&loaded), indexed_names(&snapshot));
+
+        std::fs::write(&path, &valid[SNAPSHOT_HEADER_LEN as usize..]).unwrap();
+        assert!(IndexSnapshot::load(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("format"));
+        std::fs::write(&path, &valid[..20]).unwrap();
+        assert!(IndexSnapshot::load(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("checksum"));
+        let mut corrupted = valid;
+        *corrupted.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &corrupted).unwrap();
+        assert!(IndexSnapshot::load(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("checksum"));
+        corrupted[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &corrupted).unwrap();
+        assert!(IndexSnapshot::load(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("version 99"));
     }
 
     #[test]
