@@ -1,9 +1,9 @@
 //! IPC server for daemon communication.
 
-use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::BuildHasher;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Write};
+use std::ops::Bound::{Included, Unbounded};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,18 +19,16 @@ use vicaya_watcher::IndexUpdate;
 
 pub type SharedState = Arc<RwLock<DaemonState>>;
 const RECENT_UPDATE_LIMIT: usize = 4096;
+type HardLinkGroups = HashMap<(u64, u64), HashSet<FileId>>;
 
 /// Shared daemon state.
 pub struct DaemonState {
     pub config: Config,
     pub index_file: PathBuf,
-    pub journal_file: PathBuf,
     pub snapshot: IndexSnapshot,
-    pub path_hasher: RandomState,
-    pub path_to_id: std::collections::HashMap<u64, FileId>,
-    pub path_hash_collisions: std::collections::HashMap<u64, Vec<FileId>>,
-    pub path_order: Vec<FileId>,
-    pub path_order_dirty: bool,
+    pub paths: BTreeMap<String, FileId>,
+    path_heap_bytes: usize,
+    hard_links: HardLinkGroups,
     pub name_to_ids: std::collections::HashMap<String, Vec<FileId>>,
     pub recent_order: Vec<FileId>,
     pub recent_updates: Vec<FileId>,
@@ -38,6 +36,7 @@ pub struct DaemonState {
     pub smriti: SmritiStore,
     pub last_updated: i64,
     pub reconciling: bool,
+    pub initializing: bool,
     pub startup_notice: Option<String>,
     #[cfg(test)]
     retirement_probe: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -46,6 +45,9 @@ pub struct DaemonState {
 pub(crate) enum PreparedIndexUpdate {
     Upsert(PreparedFileMeta),
     Delete(String),
+    RegisterLinks((u64, u64), HashSet<FileId>),
+    SyncLink(FileId, (u64, u64), u64, i64),
+    PruneLinks((u64, u64)),
 }
 
 pub(crate) struct PreparedFileMeta {
@@ -55,6 +57,7 @@ pub(crate) struct PreparedFileMeta {
     mtime: i64,
     dev: u64,
     ino: u64,
+    linked: bool,
 }
 
 pub(crate) struct PreparedRefresh {
@@ -63,29 +66,72 @@ pub(crate) struct PreparedRefresh {
 }
 
 impl PreparedRefresh {
-    pub(crate) fn into_updates(self, state: &DaemonState) -> Vec<PreparedIndexUpdate> {
-        let mut updates = Vec::new();
-        if self.paths.entries().values().any(|&recursive| recursive) {
-            updates.extend(state.snapshot.file_table.iter().filter_map(|(_, meta)| {
-                if meta.path_len == 0 {
-                    return None;
-                }
-                let path = state
-                    .snapshot
-                    .string_arena
-                    .get(meta.path_offset, meta.path_len)?;
-                (self.paths.includes(Path::new(path)) && !self.files.contains_key(path))
-                    .then(|| PreparedIndexUpdate::Delete(path.to_owned()))
-            }));
-        } else {
-            for path in self.paths.entries().keys() {
-                let path = path.to_string_lossy();
-                if !self.files.contains_key(path.as_ref()) {
-                    updates.push(PreparedIndexUpdate::Delete(path.into_owned()));
-                }
+    pub(crate) fn into_updates(mut self, state: &DaemonState) -> Vec<PreparedIndexUpdate> {
+        let link_metadata: HashMap<_, _> = self
+            .files
+            .values()
+            .filter(|file| file.linked)
+            .map(|file| ((file.dev, file.ino), (file.size, file.mtime)))
+            .collect();
+        let missing: HashSet<_> = link_metadata
+            .keys()
+            .filter(|&key| !state.hard_links.contains_key(key))
+            .copied()
+            .collect();
+        let discovered = discover_link_peers(&state.snapshot, &missing);
+        for file in self.files.values_mut() {
+            file.linked = link_metadata.contains_key(&(file.dev, file.ino));
+        }
+        let mut metadata_updates = Vec::new();
+        for (&key, &(size, mtime)) in &link_metadata {
+            if let Some(ids) = state.hard_links.get(&key).or_else(|| discovered.get(&key)) {
+                metadata_updates.extend(
+                    ids.iter()
+                        .map(|&id| PreparedIndexUpdate::SyncLink(id, key, size, mtime)),
+                );
             }
         }
+
+        let mut removes = Vec::new();
+        for (path, recursive) in self.paths.entries() {
+            let scope = path.to_string_lossy();
+            if *recursive {
+                let prefix = child_prefix(&scope);
+                removes.extend(
+                    state
+                        .paths_in_scope(&scope, &prefix)
+                        .filter(|(path, _)| !self.files.contains_key(path.as_str()))
+                        .map(|(path, _)| path.clone()),
+                );
+            } else if !self.files.contains_key(scope.as_ref()) {
+                removes.push(scope.into_owned());
+            }
+        }
+
+        // Keep surviving peers through every rename's delete and insert pair, then
+        // discard groups that lost all but one indexed path.
+        let affected_groups = removes
+            .iter()
+            .filter_map(|path| state.inode_for_path(path))
+            .chain(self.files.values().filter_map(|file| {
+                state
+                    .inode_for_path(&file.path)
+                    .filter(|&key| key != (file.dev, file.ino))
+            }))
+            .filter(|key| state.hard_links.contains_key(key) || discovered.contains_key(key))
+            .collect::<HashSet<_>>();
+        let mut updates: Vec<_> = discovered
+            .into_iter()
+            .map(|(key, peers)| PreparedIndexUpdate::RegisterLinks(key, peers))
+            .collect();
+        updates.extend(removes.into_iter().map(PreparedIndexUpdate::Delete));
         updates.extend(self.files.into_values().map(PreparedIndexUpdate::Upsert));
+        updates.extend(metadata_updates);
+        updates.extend(
+            affected_groups
+                .into_iter()
+                .map(PreparedIndexUpdate::PruneLinks),
+        );
         updates
     }
 }
@@ -95,43 +141,7 @@ pub(crate) fn prepare_refresh(
     updates: impl IntoIterator<Item = IndexUpdate>,
     shutdown: &AtomicBool,
 ) -> Result<PreparedRefresh> {
-    let mut paths = BTreeMap::new();
-    let mut add_path = |path: String, recursive| {
-        let mut path = PathBuf::from(path);
-        let mut recursive = recursive;
-        if config.respect_ignore_files {
-            if let Some(root) = ignore_rule_scope(&path) {
-                path = root;
-                recursive = true;
-            }
-        }
-        paths
-            .entry(path)
-            .and_modify(|current| *current |= recursive)
-            .or_insert(recursive);
-    };
-    for update in updates {
-        match update {
-            IndexUpdate::Create { path }
-            | IndexUpdate::Modify { path }
-            | IndexUpdate::Delete { path } => add_path(path, false),
-            IndexUpdate::Rescan { path: Some(path) } => add_path(path, true),
-            IndexUpdate::Move { from, to } => {
-                add_path(from, true);
-                add_path(to, true);
-            }
-            IndexUpdate::Rescan { path: None } => {
-                paths = config
-                    .index_roots
-                    .iter()
-                    .cloned()
-                    .map(|root| (root, true))
-                    .collect();
-                break;
-            }
-        }
-    }
-    let paths = Arc::new(ScanPaths::new(paths));
+    let paths = Arc::new(refresh_paths(updates));
     let mut files = HashMap::new();
     Scanner::new(config.clone()).visit_paths(
         &paths,
@@ -148,6 +158,7 @@ pub(crate) fn prepare_refresh(
                         mtime: file.mtime,
                         dev: file.dev,
                         ino: file.ino,
+                        linked: file.linked,
                     },
                 );
             }
@@ -156,28 +167,70 @@ pub(crate) fn prepare_refresh(
     Ok(PreparedRefresh { paths, files })
 }
 
-fn ignore_rule_scope(path: &Path) -> Option<PathBuf> {
-    if matches!(path.file_name()?.to_str()?, ".ignore" | ".gitignore") {
-        return path.parent().map(Path::to_path_buf);
+fn refresh_paths(updates: impl IntoIterator<Item = IndexUpdate>) -> ScanPaths {
+    let mut paths = BTreeMap::new();
+    for IndexUpdate { path, recursive } in updates {
+        paths
+            .entry(path)
+            .and_modify(|current| *current |= recursive)
+            .or_insert(recursive);
     }
-    for (ending, levels) in [(".git", 1), (".git/info", 2), (".git/info/exclude", 3)] {
-        if path.ends_with(ending) {
-            return path.ancestors().nth(levels).map(Path::to_path_buf);
+    ScanPaths::new(paths)
+}
+
+fn prepare_live_overlay(state: &SharedState, scopes: BTreeMap<PathBuf, bool>) -> PreparedRefresh {
+    let paths = Arc::new(ScanPaths::new(scopes));
+    let state = state.read().unwrap();
+    let mut files = HashMap::new();
+    let mut copy_entry = |(path, &id): (&String, &FileId)| {
+        let meta = state.snapshot.file_table.get(id).unwrap();
+        let name = state
+            .snapshot
+            .string_arena
+            .get(meta.name_offset, meta.name_len)
+            .unwrap();
+        let linked = state
+            .hard_links
+            .get(&(meta.dev, meta.ino))
+            .is_some_and(|ids| ids.contains(&id));
+        files.insert(
+            path.clone(),
+            PreparedFileMeta {
+                path: path.clone(),
+                name: name.to_owned(),
+                size: meta.size,
+                mtime: meta.mtime,
+                dev: meta.dev,
+                ino: meta.ino,
+                linked,
+            },
+        );
+    };
+    for (path, recursive) in paths.entries() {
+        let scope = path.to_string_lossy();
+        if *recursive {
+            let prefix = child_prefix(&scope);
+            state
+                .paths_in_scope(&scope, &prefix)
+                .for_each(&mut copy_entry);
+        } else if let Some(entry) = state.paths.get_key_value(scope.as_ref()) {
+            copy_entry(entry);
         }
     }
-    None
+    PreparedRefresh { paths, files }
 }
 
 impl DaemonState {
-    pub fn new(
-        config: Config,
-        index_file: PathBuf,
-        journal_file: PathBuf,
-        snapshot: IndexSnapshot,
-    ) -> Self {
-        let path_hasher = RandomState::new();
-        let (path_to_id, path_hash_collisions) = build_path_map(&snapshot, &path_hasher);
-        let path_order = build_path_order(&snapshot);
+    pub fn new(config: Config, index_file: PathBuf, mut snapshot: IndexSnapshot) -> Self {
+        let paths: BTreeMap<String, FileId> = snapshot
+            .file_table
+            .iter()
+            .filter(|(_, meta)| meta.path_len > 0)
+            .filter_map(|(id, _)| Some((snapshot_path_for_id(&snapshot, id)?.to_owned(), id)))
+            .collect();
+        let path_heap_bytes = paths.keys().map(String::capacity).sum();
+        let linked_inodes = std::mem::take(&mut snapshot.linked_inodes);
+        let hard_links = discover_link_peers(&snapshot, &linked_inodes);
         let name_to_ids = build_name_map(&snapshot);
         let recent_order = build_recent_order(&snapshot);
         let smriti_file = smriti_file_for_index(&index_file);
@@ -207,13 +260,10 @@ impl DaemonState {
         Self {
             config,
             index_file,
-            journal_file,
             snapshot,
-            path_hasher,
-            path_to_id,
-            path_hash_collisions,
-            path_order,
-            path_order_dirty: false,
+            paths,
+            path_heap_bytes,
+            hard_links,
             name_to_ids,
             recent_order,
             recent_updates: Vec::new(),
@@ -221,6 +271,7 @@ impl DaemonState {
             smriti,
             last_updated,
             reconciling: false,
+            initializing: false,
             startup_notice: None,
             #[cfg(test)]
             retirement_probe: None,
@@ -229,7 +280,12 @@ impl DaemonState {
 
     #[cfg(test)]
     fn apply_update(&mut self, update: IndexUpdate) {
-        let refresh = prepare_refresh(&self.config, [update], &AtomicBool::new(false)).unwrap();
+        self.apply_updates([update]);
+    }
+
+    #[cfg(test)]
+    fn apply_updates(&mut self, updates: impl IntoIterator<Item = IndexUpdate>) {
+        let refresh = prepare_refresh(&self.config, updates, &AtomicBool::new(false)).unwrap();
         for update in refresh.into_updates(self) {
             self.apply_prepared_update(update);
         }
@@ -239,16 +295,22 @@ impl DaemonState {
         match update {
             PreparedIndexUpdate::Upsert(file) => self.upsert_prepared(file),
             PreparedIndexUpdate::Delete(path) => self.remove_path(&path),
+            PreparedIndexUpdate::RegisterLinks(key, peers) => {
+                self.hard_links.entry(key).or_insert(peers);
+            }
+            PreparedIndexUpdate::SyncLink(id, key, size, mtime) => {
+                self.sync_link_metadata(id, key, size, mtime);
+            }
+            PreparedIndexUpdate::PruneLinks(key) => {
+                if self.hard_links.get(&key).is_some_and(|ids| ids.len() < 2) {
+                    self.hard_links.remove(&key);
+                }
+            }
         }
     }
 
     fn indexed_file_count(&self) -> usize {
-        self.path_to_id.len()
-            + self
-                .path_hash_collisions
-                .values()
-                .map(|ids| ids.len())
-                .sum::<usize>()
+        self.paths.len()
     }
 
     fn estimated_index_allocated_bytes(&self) -> u64 {
@@ -258,17 +320,15 @@ impl DaemonState {
     }
 
     fn estimated_state_allocated_bytes(&self) -> u64 {
-        let collisions_vec_bytes: usize = self
-            .path_hash_collisions
-            .values()
-            .map(|ids| ids.capacity() * std::mem::size_of::<FileId>())
-            .sum();
-
         (self.estimated_index_allocated_bytes() as usize
-            + hash_map_allocated_bytes(&self.path_to_id)
-            + hash_map_allocated_bytes(&self.path_hash_collisions)
-            + collisions_vec_bytes
-            + self.path_order.capacity() * std::mem::size_of::<FileId>()
+            + self.path_heap_bytes
+            + estimated_path_tree_bytes(self.paths.len())
+            + hash_map_allocated_bytes(&self.hard_links)
+            + self
+                .hard_links
+                .values()
+                .map(|ids| ids.capacity() * (std::mem::size_of::<FileId>() + 1))
+                .sum::<usize>()
             + hash_map_allocated_bytes(&self.name_to_ids)
             + self
                 .name_to_ids
@@ -279,93 +339,33 @@ impl DaemonState {
             + self.recent_updates.capacity() * std::mem::size_of::<FileId>()) as u64
     }
 
-    fn path_hash(&self, path: &str) -> u64 {
-        self.path_hasher.hash_one(path)
-    }
-
-    fn file_id_matches_path(&self, file_id: FileId, path: &str) -> bool {
-        let Some(meta) = self.snapshot.file_table.get(file_id) else {
-            return false;
-        };
-        let Some(existing_path) = self
-            .snapshot
-            .string_arena
-            .get(meta.path_offset, meta.path_len)
-        else {
-            return false;
-        };
-        existing_path == path
-    }
-
     fn get_file_id_for_path(&self, path: &str) -> Option<FileId> {
-        let hash = self.path_hash(path);
-
-        if let Some(ids) = self.path_hash_collisions.get(&hash) {
-            return ids
-                .iter()
-                .copied()
-                .find(|&file_id| self.file_id_matches_path(file_id, path));
-        }
-
-        let file_id = self.path_to_id.get(&hash).copied()?;
-        self.file_id_matches_path(file_id, path).then_some(file_id)
+        self.paths.get(path).copied()
     }
 
-    fn insert_path_mapping(&mut self, path: &str, file_id: FileId) {
-        let hash = self.path_hash(path);
-
-        if let Some(ids) = self.path_hash_collisions.get_mut(&hash) {
-            ids.push(file_id);
-            return;
-        }
-
-        let Some(existing) = self.path_to_id.get(&hash).copied() else {
-            self.path_to_id.insert(hash, file_id);
-            return;
-        };
-
-        if self.file_id_matches_path(existing, path) {
-            self.path_to_id.insert(hash, file_id);
-            return;
-        }
-
-        self.path_to_id.remove(&hash);
-        self.path_hash_collisions
-            .insert(hash, vec![existing, file_id]);
-    }
-
-    fn mark_path_order_dirty(&mut self) {
-        self.path_order_dirty = true;
+    fn paths_in_scope<'a>(
+        &'a self,
+        scope: &str,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a String, &'a FileId)> {
+        let exact_in_range = scope == prefix;
+        self.paths.get_key_value(scope).into_iter().chain(
+            self.paths
+                .range::<str, _>((Included(prefix), Unbounded))
+                .take_while(move |(path, _)| path.starts_with(prefix))
+                .filter(move |(path, _)| !exact_in_range || path.as_str() != prefix),
+        )
     }
 
     fn scoped_file_ids_up_to(&self, scope: &Path, max_ids: usize) -> Option<(Vec<FileId>, bool)> {
-        if self.path_order_dirty {
-            return None;
-        }
-
-        let (scope, scope_child_prefix) = normalized_scope_parts(scope)?;
-        let start = self.path_order.partition_point(|&id| {
-            snapshot_path_for_id(&self.snapshot, id).is_some_and(|path| path < scope.as_str())
-        });
-
-        let mut ids = Vec::new();
-        for &file_id in &self.path_order[start..] {
-            let Some(path) = snapshot_path_for_id(&self.snapshot, file_id) else {
-                continue;
-            };
-            if path_is_in_normalized_scope(path, &scope, &scope_child_prefix) {
-                ids.push(file_id);
-                if ids.len() > max_ids {
-                    return Some((ids, false));
-                }
-                continue;
-            }
-            if path > scope.as_str() && !path.starts_with(&scope_child_prefix) {
-                break;
-            }
-        }
-
-        Some((ids, true))
+        let (scope, prefix) = normalized_scope_parts(scope)?;
+        let ids: Vec<_> = self
+            .paths_in_scope(&scope, &prefix)
+            .take(max_ids.saturating_add(1))
+            .map(|(_, &id)| id)
+            .collect();
+        let complete = ids.len() <= max_ids;
+        Some((ids, complete))
     }
 
     fn recent_file_ids(&self, limit: usize, scope: Option<&Path>) -> Option<Vec<FileId>> {
@@ -454,7 +454,9 @@ impl DaemonState {
         let Some(ids) = self.name_to_ids.get_mut(&key) else {
             return;
         };
-        ids.retain(|&id| id != file_id);
+        if let Ok(position) = ids.binary_search(&file_id) {
+            ids.remove(position);
+        }
         if ids.is_empty() {
             self.name_to_ids.remove(&key);
         }
@@ -479,70 +481,44 @@ impl DaemonState {
         self.recent_updates.retain(|&id| id != file_id);
     }
 
-    fn remove_path_mapping(&mut self, path: &str) -> Option<FileId> {
-        let hash = self.path_hash(path);
-        let snapshot = &self.snapshot;
-
-        if let Some(ids) = self.path_hash_collisions.get_mut(&hash) {
-            let pos = ids.iter().position(|&file_id| {
-                let Some(meta) = snapshot.file_table.get(file_id) else {
-                    return false;
-                };
-                let Some(existing_path) =
-                    snapshot.string_arena.get(meta.path_offset, meta.path_len)
-                else {
-                    return false;
-                };
-                existing_path == path
-            })?;
-            let file_id = ids.remove(pos);
-
-            match ids.len() {
-                0 => {
-                    self.path_hash_collisions.remove(&hash);
-                }
-                1 => {
-                    let remaining = ids[0];
-                    self.path_hash_collisions.remove(&hash);
-                    self.path_to_id.insert(hash, remaining);
-                }
-                _ => {}
-            }
-
-            return Some(file_id);
-        }
-
-        let file_id = self.path_to_id.get(&hash).copied()?;
-        if !self.file_id_matches_path(file_id, path) {
-            return None;
-        }
-
-        self.path_to_id.remove(&hash);
-        Some(file_id)
+    fn inode_for_path(&self, path: &str) -> Option<(u64, u64)> {
+        let meta = self
+            .snapshot
+            .file_table
+            .get(self.get_file_id_for_path(path)?)?;
+        Some((meta.dev, meta.ino))
     }
 
     fn upsert_prepared(&mut self, file: PreparedFileMeta) {
         let path = file.path.as_str();
         let name = file.name.as_str();
+        let key = (file.dev, file.ino);
+        let file_id;
 
-        if let Some(file_id) = self.get_file_id_for_path(path) {
+        if let Some(existing) = self.get_file_id_for_path(path) {
+            file_id = existing;
             let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
                 return;
             };
+            let old_key = (meta.dev, meta.ino);
             if (meta.size, meta.mtime, meta.dev, meta.ino)
                 == (file.size, file.mtime, file.dev, file.ino)
             {
+                self.track_link(file_id, key, file.linked);
                 return;
             }
             meta.size = file.size;
             meta.mtime = file.mtime;
             meta.dev = file.dev;
             meta.ino = file.ino;
+            if old_key != key {
+                self.remove_hard_link(old_key, file_id);
+            }
             self.mark_recent_update(file_id);
         } else {
             let (path_offset, path_len) = self.snapshot.string_arena.add(path);
             let (name_offset, name_len) = self.snapshot.string_arena.add(name);
-            let file_id = self.snapshot.file_table.insert(FileMeta {
+            file_id = self.snapshot.file_table.insert(FileMeta {
                 path_offset,
                 path_len,
                 name_offset,
@@ -553,16 +529,55 @@ impl DaemonState {
                 ino: file.ino,
             });
             self.snapshot.trigram_index.add(file_id, name);
-            self.insert_path_mapping(path, file_id);
-            self.mark_path_order_dirty();
+            let path = path.to_owned();
+            self.path_heap_bytes += path.capacity();
+            self.paths.insert(path, file_id);
             self.insert_name_mapping(file_id);
             self.mark_recent_update(file_id);
         }
+        self.track_link(file_id, key, file.linked);
         self.last_updated = now_epoch_seconds();
     }
 
+    fn track_link(&mut self, file_id: FileId, key: (u64, u64), linked: bool) {
+        if linked {
+            self.hard_links.entry(key).or_default().insert(file_id);
+        }
+    }
+
+    fn sync_link_metadata(&mut self, file_id: FileId, key: (u64, u64), size: u64, mtime: i64) {
+        if !self
+            .hard_links
+            .get(&key)
+            .is_some_and(|ids| ids.contains(&file_id))
+        {
+            return;
+        }
+        let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
+            return;
+        };
+        if meta.path_len > 0
+            && (meta.dev, meta.ino) == key
+            && (meta.size, meta.mtime) != (size, mtime)
+        {
+            meta.size = size;
+            meta.mtime = mtime;
+            self.mark_recent_update(file_id);
+            self.last_updated = now_epoch_seconds();
+        }
+    }
+
+    fn remove_hard_link(&mut self, key: (u64, u64), file_id: FileId) {
+        if let Some(ids) = self.hard_links.get_mut(&key) {
+            ids.remove(&file_id);
+            if ids.is_empty() {
+                self.hard_links.remove(&key);
+            }
+        }
+    }
+
     fn remove_path(&mut self, path: &str) {
-        let Some(file_id) = self.remove_path_mapping(path) else {
+        let Some((path, file_id)) = self.paths.remove_entry(path) else {
             return;
         };
         let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
@@ -574,11 +589,13 @@ impl DaemonState {
             .get(meta.name_offset, meta.name_len)
             .unwrap_or("")
             .to_owned();
+        let key = (meta.dev, meta.ino);
         meta.path_len = 0;
         meta.name_len = 0;
         meta.size = 0;
         meta.mtime = 0;
-        self.mark_path_order_dirty();
+        self.remove_hard_link(key, file_id);
+        self.path_heap_bytes -= path.capacity();
         self.remove_recent_update(file_id);
         self.snapshot.trigram_index.remove_text(file_id, &old_name);
         self.remove_name_mapping(file_id, &old_name);
@@ -593,12 +610,12 @@ fn normalized_scope_parts(scope: &Path) -> Option<(String, String)> {
     } else {
         scope.to_string()
     };
-    let scope_child_prefix = if scope == "/" {
-        "/".to_string()
-    } else {
-        format!("{scope}/")
-    };
+    let scope_child_prefix = child_prefix(&scope);
     Some((scope, scope_child_prefix))
+}
+
+fn child_prefix(scope: &str) -> String {
+    format!("{}/", scope.trim_end_matches('/'))
 }
 
 fn path_is_in_normalized_scope(path: &str, scope: &str, scope_child_prefix: &str) -> bool {
@@ -681,6 +698,15 @@ fn apply_smriti_boosts(
     }
 }
 
+fn estimated_path_tree_bytes(paths: usize) -> usize {
+    // BTreeMap does not expose its allocation sizes. Approximate the standard
+    // library's 11-slot nodes as half full, with headers and child pointers.
+    let nodes = paths.div_ceil(6);
+    let node_bytes = 11 * (std::mem::size_of::<String>() + std::mem::size_of::<FileId>())
+        + 4 * std::mem::size_of::<usize>();
+    nodes * node_bytes
+}
+
 fn hash_map_allocated_bytes<K, V>(map: &std::collections::HashMap<K, V>) -> usize {
     // `HashMap` allocates a contiguous bucket array plus a control byte array.
     // We approximate control bytes as 1 byte per bucket (hashbrown SwissTable style).
@@ -692,63 +718,25 @@ fn snapshot_path_for_id(snapshot: &IndexSnapshot, file_id: FileId) -> Option<&st
     snapshot.string_arena.get(meta.path_offset, meta.path_len)
 }
 
-fn build_path_map(
-    snapshot: &IndexSnapshot,
-    hasher: &RandomState,
-) -> (
-    std::collections::HashMap<u64, FileId>,
-    std::collections::HashMap<u64, Vec<FileId>>,
-) {
-    let mut map = std::collections::HashMap::with_capacity(snapshot.file_table.len());
-    let mut collisions = std::collections::HashMap::<u64, Vec<FileId>>::new();
-
-    for (file_id, meta) in snapshot.file_table.iter() {
-        if meta.path_len == 0 {
-            continue;
-        }
-
-        let Some(path) = snapshot.string_arena.get(meta.path_offset, meta.path_len) else {
-            continue;
-        };
-
-        let hash = hasher.hash_one(path);
-
-        if let Some(ids) = collisions.get_mut(&hash) {
-            ids.push(file_id);
-            continue;
-        }
-
-        let Some(existing) = map.get(&hash).copied() else {
-            map.insert(hash, file_id);
-            continue;
-        };
-
-        let existing_path = snapshot_path_for_id(snapshot, existing).unwrap_or("");
-        if existing_path == path {
-            // Duplicate path (unexpected); prefer the latest ID deterministically.
-            map.insert(hash, file_id);
-            continue;
-        }
-
-        map.remove(&hash);
-        collisions.insert(hash, vec![existing, file_id]);
+fn discover_link_peers(snapshot: &IndexSnapshot, missing: &HashSet<(u64, u64)>) -> HardLinkGroups {
+    let mut groups = HardLinkGroups::new();
+    if missing.is_empty() {
+        return groups;
     }
-
-    (map, collisions)
-}
-
-fn build_path_order(snapshot: &IndexSnapshot) -> Vec<FileId> {
-    let mut ids: Vec<FileId> = snapshot
-        .file_table
-        .iter()
-        .filter_map(|(file_id, meta)| (meta.path_len > 0).then_some(file_id))
-        .collect();
-    ids.sort_unstable_by(|&a, &b| {
-        let a_path = snapshot_path_for_id(snapshot, a).unwrap_or("");
-        let b_path = snapshot_path_for_id(snapshot, b).unwrap_or("");
-        a_path.cmp(b_path).then_with(|| a.cmp(&b))
-    });
-    ids
+    // Notifications can name a new alias without naming its formerly single-link
+    // peer. Find all missing keys in one read-side pass. Never do this in an upsert.
+    #[cfg(test)]
+    assert!(
+        !crate::WATCHER_STATE_WRITE_HELD.get(),
+        "full file-table walk during a live index write"
+    );
+    for (id, meta) in snapshot.file_table.iter() {
+        let key = (meta.dev, meta.ino);
+        if meta.path_len > 0 && missing.contains(&key) {
+            groups.entry(key).or_default().insert(id);
+        }
+    }
+    groups
 }
 
 fn build_name_map(snapshot: &IndexSnapshot) -> std::collections::HashMap<String, Vec<FileId>> {
@@ -781,78 +769,20 @@ fn build_recent_order(snapshot: &IndexSnapshot) -> Vec<FileId> {
     ids
 }
 
-fn journal_len(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-}
-
-fn apply_journal_from_offset<F>(path: &Path, offset: u64, mut apply: F) -> usize
-where
-    F: FnMut(IndexUpdate),
-{
-    use std::io::{BufRead, Seek};
-
-    let Ok(file) = std::fs::File::open(path) else {
-        return 0;
-    };
-
-    let mut reader = BufReader::new(file);
-    if offset > 0 {
-        let _ = reader.seek(std::io::SeekFrom::Start(offset));
-    }
-
-    let mut applied = 0usize;
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                error!("Failed to read journal line: {}", e);
-                continue;
-            }
-        }
-
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        match serde_json::from_str::<IndexUpdate>(trimmed) {
-            Ok(update) => {
-                apply(update);
-                applied += 1;
-            }
-            Err(e) => error!("Skipping invalid journal entry: {}", e),
-        }
-    }
-
-    applied
-}
-
-fn truncate_journal(path: &Path) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    file.flush()?;
-    Ok(())
-}
-
 fn replace_state(state: &SharedState, mut rebuilt: DaemonState) {
     let old_state = {
-        let mut state = state.write().unwrap();
-        rebuilt.smriti = std::mem::take(&mut state.smriti);
-        std::mem::replace(&mut *state, rebuilt)
+        let mut current = state.write().unwrap();
+        let acquired = std::time::Instant::now();
+        rebuilt.smriti = std::mem::take(&mut current.smriti);
+        rebuilt.startup_notice = current.startup_notice.take();
+        let old = std::mem::replace(&mut *current, rebuilt);
+        drop(current);
+        tracing::trace!(
+            target: "vicaya_watcher_timing",
+            hold_us = acquired.elapsed().as_micros() as u64,
+            "snapshot state write lock"
+        );
+        old
     };
 
     // Dropping a multi-GB old state can monopolize allocator locks and stall
@@ -908,81 +838,225 @@ fn relieve_malloc_pressure() -> usize {
     0
 }
 
-pub fn full_rebuild_from_disk(
-    state: &SharedState,
-    journal_lock: &Arc<Mutex<()>>,
-    rebuild_lock: &Arc<Mutex<()>>,
-    shutdown: &AtomicBool,
-) -> Result<usize> {
-    let _rebuild_guard = rebuild_lock.lock().unwrap();
+const REBUILD_EVENT_CAPACITY: usize = 8192;
+const REBUILD_CATCH_UP_PASSES: usize = 3;
+const STARTUP_SCOPE_BUDGET: usize = 64_000_000;
 
-    {
-        let mut state = state.write().unwrap();
-        state.reconciling = true;
+/// Live refreshes and the rebuild's final state swap share this barrier.
+#[derive(Default)]
+pub(crate) struct RebuildEvents {
+    pending: Option<RebuildChanges>,
+    reconcile_requested: bool,
+    immediate_reconcile: bool,
+    startup_catch_up: bool,
+    generation: u64,
+    #[cfg(test)]
+    startup_budget_override: Option<usize>,
+}
+
+#[derive(Default)]
+struct RebuildChanges {
+    paths: BTreeMap<PathBuf, bool>,
+    overflowed: bool,
+    startup_budget_remaining: Option<usize>,
+}
+
+fn startup_scope_bytes(path: &Path) -> usize {
+    // Include the B-tree's spare slots and both allocation headers.
+    96 + path.as_os_str().len().next_multiple_of(16)
+}
+
+impl RebuildEvents {
+    fn begin(&mut self, initializing: bool) {
+        let budget = STARTUP_SCOPE_BUDGET;
+        #[cfg(test)]
+        let budget = self.startup_budget_override.unwrap_or(budget);
+        self.pending = Some(RebuildChanges {
+            startup_budget_remaining: initializing.then_some(budget),
+            ..RebuildChanges::default()
+        });
     }
 
-    let result = (|| {
-        let (config, index_file, journal_file) = {
-            let state = state.read().unwrap();
-            (
-                state.config.clone(),
-                state.index_file.clone(),
-                state.journal_file.clone(),
-            )
+    pub(crate) fn remember(&mut self, batch: &[IndexUpdate]) {
+        let Some(pending) = self.pending.as_mut().filter(|pending| !pending.overflowed) else {
+            return;
         };
-
-        let journal_offset = {
-            let _guard = journal_lock.lock().unwrap();
-            journal_len(&journal_file)
-        };
-
-        info!("Starting full index rebuild from disk...");
-        let scanner = Scanner::new(config.clone());
-        let snapshot = scanner.scan_until_cancelled(|| shutdown.load(Ordering::Relaxed))?;
-        let files_indexed = snapshot.file_table.len();
-
-        // Finalize without holding the shared state write lock for expensive work.
-        // Holding the journal lock blocks watcher writes, but search/status can keep
-        // reading the previous hot snapshot until the final pointer-sized swap.
-        let _journal_guard = journal_lock.lock().unwrap();
-        let applied_updates = {
-            let mut rebuilt =
-                DaemonState::new(config, index_file.clone(), journal_file.clone(), snapshot);
-            let mut updates = Vec::new();
-            let applied_updates =
-                apply_journal_from_offset(&journal_file, journal_offset, |update| {
-                    updates.push(update);
-                });
-            if !updates.is_empty() {
-                let refresh = prepare_refresh(&rebuilt.config, updates, shutdown)?;
-                for update in refresh.into_updates(&rebuilt) {
-                    rebuilt.apply_prepared_update(update);
-                }
+        for IndexUpdate { path, recursive } in batch {
+            if let Some(current) = pending.paths.get_mut(path) {
+                *current |= *recursive;
+                continue;
             }
-
-            rebuilt.snapshot.save(&index_file)?;
-            truncate_journal(&journal_file)?;
-            rebuilt.last_updated = now_epoch_seconds();
-            rebuilt.reconciling = false;
-
-            replace_state(state, rebuilt);
-            applied_updates
-        };
-
-        info!("Full rebuild complete: {} files indexed", files_indexed);
-        if applied_updates > 0 {
-            debug!("Full rebuild included {} journal updates", applied_updates);
+            let accepted = if let Some(remaining) = &mut pending.startup_budget_remaining {
+                let bytes = startup_scope_bytes(path);
+                if bytes > *remaining {
+                    false
+                } else {
+                    *remaining -= bytes;
+                    true
+                }
+            } else {
+                pending.paths.len() < REBUILD_EVENT_CAPACITY
+            };
+            if !accepted {
+                pending.overflowed = true;
+                self.reconcile_requested = true;
+                break;
+            }
+            pending.paths.insert(path.clone(), *recursive);
         }
+    }
 
-        Ok(files_indexed)
+    pub(crate) fn request_reconcile(&mut self) {
+        self.reconcile_requested = true;
+    }
+
+    pub(crate) fn take_reconcile_request(&mut self) -> bool {
+        std::mem::take(&mut self.reconcile_requested)
+    }
+
+    pub(crate) fn take_immediate_reconcile(&mut self) -> bool {
+        std::mem::take(&mut self.immediate_reconcile)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+pub fn full_rebuild_from_disk(
+    state: &SharedState,
+    events: &Mutex<RebuildEvents>,
+    rebuild_lock: &Mutex<()>,
+    shutdown: &AtomicBool,
+) -> Result<Option<usize>> {
+    rebuild_with(
+        state,
+        events,
+        rebuild_lock,
+        shutdown,
+        |config| {
+            Scanner::new(config.clone()).scan_until_cancelled(|| shutdown.load(Ordering::Relaxed))
+        },
+        refresh_rebuilt,
+    )
+}
+
+fn rebuild_with(
+    state: &SharedState,
+    events: &Mutex<RebuildEvents>,
+    rebuild_lock: &Mutex<()>,
+    shutdown: &AtomicBool,
+    scan: impl FnOnce(&Config) -> Result<IndexSnapshot>,
+    mut replay: impl FnMut(&mut DaemonState, Vec<IndexUpdate>, &AtomicBool) -> Result<()>,
+) -> Result<Option<usize>> {
+    let _rebuild_guard = rebuild_lock.lock().unwrap();
+    let (config, index_file, initializing) = {
+        let mut events = events.lock().unwrap();
+        let mut current = state.write().unwrap();
+        events.begin(current.initializing);
+        current.reconciling = true;
+        (
+            current.config.clone(),
+            current.index_file.clone(),
+            current.initializing,
+        )
+    };
+
+    let result = (|| {
+        info!("Starting full index rebuild from disk...");
+        let snapshot = scan(&config)?;
+        snapshot.save(&index_file)?;
+        let mut rebuilt = DaemonState::new(config, index_file, snapshot);
+
+        // Replay off-lock, then copy any remaining dirty scopes from the live
+        // state before publishing. Continuous edits need no empty-queue instant.
+        for pass in 0..=REBUILD_CATCH_UP_PASSES {
+            let barrier_started = std::time::Instant::now();
+            let mut events = events.lock().unwrap();
+            let acquired = std::time::Instant::now();
+            let pending = events.pending.as_mut().unwrap();
+            if pending.overflowed && !initializing {
+                // Preserve the searchable state if we dropped changes needed
+                // to publish this replacement. The overflow queues a retry.
+                return Ok(None);
+            }
+            let overflowed = pending.overflowed;
+            let scopes = std::mem::take(&mut pending.paths);
+            if scopes.is_empty() || pass == REBUILD_CATCH_UP_PASSES {
+                apply_live_overlay(state, &mut rebuilt, scopes);
+                if initializing && overflowed {
+                    warn!("Startup change retention reached its memory ceiling. Publishing the index and reconciling immediately.");
+                    events.immediate_reconcile = true;
+                    events.startup_catch_up = true;
+                    rebuilt.reconciling = true;
+                } else {
+                    events.startup_catch_up = false;
+                }
+                let count = rebuilt.indexed_file_count();
+                replace_state(state, rebuilt);
+                events.generation = events.generation.wrapping_add(1);
+                events.pending = None;
+                drop(events);
+                tracing::trace!(
+                    target: "vicaya_watcher_timing",
+                    hold_us = acquired.elapsed().as_micros() as u64,
+                    wait_us = acquired.duration_since(barrier_started).as_micros() as u64,
+                    "snapshot publication event barrier"
+                );
+                info!("Full rebuild complete: {} files indexed", count);
+                return Ok(Some(count));
+            }
+            drop(events);
+            if initializing {
+                apply_live_overlay(state, &mut rebuilt, scopes);
+            } else {
+                let updates = scopes
+                    .into_iter()
+                    .map(|(path, recursive)| IndexUpdate { path, recursive })
+                    .collect();
+                replay(&mut rebuilt, updates, shutdown)?;
+            }
+        }
+        unreachable!("the last catch-up pass always returns")
     })();
 
-    if result.is_err() {
-        let mut state = state.write().unwrap();
-        state.reconciling = false;
+    if !matches!(&result, Ok(Some(_))) {
+        let mut events = events.lock().unwrap();
+        events.pending = None;
+        if !shutdown.load(Ordering::Relaxed) {
+            events.request_reconcile();
+        }
+        state.write().unwrap().reconciling = events.startup_catch_up;
     }
 
     result
+}
+
+fn apply_live_overlay(
+    state: &SharedState,
+    rebuilt: &mut DaemonState,
+    scopes: BTreeMap<PathBuf, bool>,
+) {
+    if !scopes.is_empty() {
+        let overlay = prepare_live_overlay(state, scopes);
+        for update in overlay.into_updates(rebuilt) {
+            rebuilt.apply_prepared_update(update);
+        }
+    }
+}
+
+fn refresh_rebuilt(
+    rebuilt: &mut DaemonState,
+    pending: Vec<IndexUpdate>,
+    shutdown: &AtomicBool,
+) -> Result<()> {
+    if !pending.is_empty() {
+        let refresh = prepare_refresh(&rebuilt.config, pending, shutdown)?;
+        for update in refresh.into_updates(rebuilt) {
+            rebuilt.apply_prepared_update(update);
+        }
+    }
+    Ok(())
 }
 
 /// IPC server that handles client connections.
@@ -996,7 +1070,7 @@ pub struct IpcServer {
 struct IpcHandler {
     state: SharedState,
     shutdown: Arc<AtomicBool>,
-    journal_lock: Arc<Mutex<()>>,
+    rebuild_events: Arc<Mutex<RebuildEvents>>,
     rebuild_lock: Arc<Mutex<()>>,
     smriti_persist_lock: Arc<Mutex<()>>,
 }
@@ -1007,7 +1081,7 @@ impl IpcServer {
         socket_path: &Path,
         state: SharedState,
         shutdown: Arc<AtomicBool>,
-        journal_lock: Arc<Mutex<()>>,
+        rebuild_events: Arc<Mutex<RebuildEvents>>,
         rebuild_lock: Arc<Mutex<()>>,
     ) -> Result<Self> {
         // If a socket exists and is connectable, assume another daemon is already running.
@@ -1044,7 +1118,7 @@ impl IpcServer {
             handler: IpcHandler {
                 state,
                 shutdown,
-                journal_lock,
+                rebuild_events,
                 rebuild_lock,
                 smriti_persist_lock: Arc::new(Mutex::new(())),
             },
@@ -1053,6 +1127,11 @@ impl IpcServer {
 
     /// Run the server loop.
     pub fn run(&self) -> Result<()> {
+        let mut socket = libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         while !self.handler.shutdown.load(Ordering::Relaxed) {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
@@ -1063,7 +1142,14 @@ impl IpcServer {
                     std::thread::spawn(move || handler.handle_client(stream));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    // The listener owns the descriptor for the duration of poll.
+                    // The timeout lets us notice shutdown from a client thread.
+                    if unsafe { libc::poll(&mut socket, 1, 50) } < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() != std::io::ErrorKind::Interrupted {
+                            return Err(error.into());
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("Failed to accept connection: {}", e);
@@ -1139,6 +1225,14 @@ impl IpcHandler {
                 recent_if_empty,
             } => {
                 let state = self.state.read().unwrap();
+                if state.initializing {
+                    return Response::Error {
+                        message: state
+                            .startup_notice
+                            .clone()
+                            .unwrap_or_else(|| "Building the initial index".into()),
+                    };
+                }
                 let engine = QueryEngine::new(
                     &state.snapshot.file_table,
                     &state.snapshot.string_arena,
@@ -1242,6 +1336,7 @@ impl IpcHandler {
                     state_allocated_bytes: state.estimated_state_allocated_bytes(),
                     last_updated: state.last_updated,
                     reconciling: state.reconciling,
+                    initializing: state.initializing,
                     startup_notice: state.startup_notice.clone(),
                 }
             }
@@ -1265,11 +1360,12 @@ impl IpcHandler {
 
                 match full_rebuild_from_disk(
                     &self.state,
-                    &self.journal_lock,
+                    &self.rebuild_events,
                     &self.rebuild_lock,
                     &self.shutdown,
                 ) {
-                    Ok(files_indexed) => Response::RebuildComplete { files_indexed },
+                    Ok(Some(files_indexed)) => Response::RebuildComplete { files_indexed },
+                    Ok(None) => Response::Error { message: "Filesystem changes outpaced the rebuild. The daemon queued another reconciliation.".into() },
                     Err(e) => Response::Error {
                         message: format!("Rebuild failed: {}", e),
                     },
@@ -1427,12 +1523,7 @@ mod tests {
         let config = test_config(root, vicaya_dir);
         std::fs::create_dir_all(&config.index_path).unwrap();
         let snapshot = Scanner::new(config.clone()).scan().unwrap();
-        DaemonState::new(
-            config,
-            vicaya_dir.join("index.bin"),
-            vicaya_dir.join("journal.log"),
-            snapshot,
-        )
+        DaemonState::new(config, vicaya_dir.join("index.bin"), snapshot)
     }
 
     fn retirement_probe() -> Arc<std::sync::atomic::AtomicUsize> {
@@ -1520,10 +1611,16 @@ mod tests {
         let file_id = state.get_file_id_for_path(&from.to_string_lossy()).unwrap();
 
         std::fs::rename(&from, &to).unwrap();
-        state.apply_update(IndexUpdate::Move {
-            from: from.to_string_lossy().to_string(),
-            to: to.to_string_lossy().to_string(),
-        });
+        state.apply_updates([
+            IndexUpdate {
+                path: from.clone(),
+                recursive: true,
+            },
+            IndexUpdate {
+                path: to.clone(),
+                recursive: true,
+            },
+        ]);
 
         assert!(state
             .get_file_id_for_path(&from.to_string_lossy())
@@ -1547,10 +1644,16 @@ mod tests {
         let overwritten_id = state.get_file_id_for_path(&to.to_string_lossy()).unwrap();
 
         std::fs::rename(&from, &to).unwrap();
-        state.apply_update(IndexUpdate::Move {
-            from: from.to_string_lossy().to_string(),
-            to: to.to_string_lossy().to_string(),
-        });
+        state.apply_updates([
+            IndexUpdate {
+                path: from.clone(),
+                recursive: true,
+            },
+            IndexUpdate {
+                path: to.clone(),
+                recursive: true,
+            },
+        ]);
 
         assert!(state
             .get_file_id_for_path(&from.to_string_lossy())
@@ -1569,6 +1672,45 @@ mod tests {
     }
 
     #[test]
+    fn a_reused_device_and_inode_never_replaces_an_indexed_path() {
+        let vicaya_dir = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let mut state = build_state(root.path(), vicaya_dir.path());
+        let seed = 0x55CAFEu64;
+        println!("inode reuse fixture seed {seed:#x}");
+        let inode = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let prepared = |name: &str, linked| {
+            PreparedIndexUpdate::Upsert(PreparedFileMeta {
+                path: root.path().join(name).to_string_lossy().into_owned(),
+                name: name.into(),
+                size: 16,
+                mtime: 1,
+                dev: 2,
+                ino: inode,
+                linked,
+            })
+        };
+        state.apply_prepared_update(prepared("former", true));
+        state.apply_prepared_update(prepared("former-alias", true));
+        state.apply_prepared_update(prepared("reused", false));
+        for name in ["former", "former-alias", "reused"] {
+            assert!(state
+                .paths
+                .contains_key(root.path().join(name).to_string_lossy().as_ref()));
+        }
+
+        for name in ["former", "former-alias"] {
+            state.apply_prepared_update(PreparedIndexUpdate::Delete(
+                root.path().join(name).to_string_lossy().into_owned(),
+            ));
+        }
+        assert!(state
+            .paths
+            .contains_key(root.path().join("reused").to_string_lossy().as_ref()));
+        assert_eq!(state.paths.len(), 2, "root and the new path");
+    }
+
+    #[test]
     fn apply_update_create_modify_delete_and_exclusions_keep_maps_consistent() {
         let vicaya_dir = tempdir().unwrap();
         let root = tempdir().unwrap();
@@ -1576,15 +1718,17 @@ mod tests {
 
         let file = root.path().join("note.txt");
         std::fs::write(&file, "one").unwrap();
-        state.apply_update(IndexUpdate::Create {
-            path: file.to_string_lossy().to_string(),
+        state.apply_update(IndexUpdate {
+            path: file.clone(),
+            recursive: false,
         });
         let file_id = state.get_file_id_for_path(&file.to_string_lossy()).unwrap();
         assert!(state.indexed_file_count() >= 1);
 
         std::fs::write(&file, "updated").unwrap();
-        state.apply_update(IndexUpdate::Modify {
-            path: file.to_string_lossy().to_string(),
+        state.apply_update(IndexUpdate {
+            path: file.clone(),
+            recursive: false,
         });
         let meta = state.snapshot.file_table.get(file_id).unwrap();
         assert_eq!(meta.size, 7);
@@ -1593,16 +1737,18 @@ mod tests {
         let excluded = root.path().join("target").join("ignored.txt");
         std::fs::create_dir_all(excluded.parent().unwrap()).unwrap();
         std::fs::write(&excluded, "ignored").unwrap();
-        state.apply_update(IndexUpdate::Create {
-            path: excluded.to_string_lossy().to_string(),
+        state.apply_update(IndexUpdate {
+            path: excluded.clone(),
+            recursive: false,
         });
         assert!(state
             .get_file_id_for_path(&excluded.to_string_lossy())
             .is_none());
 
         std::fs::remove_file(&file).unwrap();
-        state.apply_update(IndexUpdate::Delete {
-            path: file.to_string_lossy().to_string(),
+        state.apply_update(IndexUpdate {
+            path: file.clone(),
+            recursive: false,
         });
         assert!(state
             .get_file_id_for_path(&file.to_string_lossy())
@@ -1619,10 +1765,16 @@ mod tests {
         let unknown = root.path().join("missing.txt");
         let created = root.path().join("created.txt");
         std::fs::write(&created, "created").unwrap();
-        state.apply_update(IndexUpdate::Move {
-            from: unknown.to_string_lossy().to_string(),
-            to: created.to_string_lossy().to_string(),
-        });
+        state.apply_updates([
+            IndexUpdate {
+                path: unknown.clone(),
+                recursive: true,
+            },
+            IndexUpdate {
+                path: created.clone(),
+                recursive: true,
+            },
+        ]);
         let created_id = state
             .get_file_id_for_path(&created.to_string_lossy())
             .unwrap();
@@ -1631,10 +1783,16 @@ mod tests {
         let excluded = root.path().join("target").join("created.txt");
         std::fs::create_dir_all(excluded.parent().unwrap()).unwrap();
         std::fs::rename(&created, &excluded).unwrap();
-        state.apply_update(IndexUpdate::Move {
-            from: created.to_string_lossy().to_string(),
-            to: excluded.to_string_lossy().to_string(),
-        });
+        state.apply_updates([
+            IndexUpdate {
+                path: created.clone(),
+                recursive: true,
+            },
+            IndexUpdate {
+                path: excluded.clone(),
+                recursive: true,
+            },
+        ]);
 
         assert!(state
             .get_file_id_for_path(&created.to_string_lossy())
@@ -1649,33 +1807,632 @@ mod tests {
     }
 
     #[test]
-    fn journal_replay_skips_bad_lines_and_truncate_resets_file() {
+    fn seeded_overflow_retains_live_changes_on_both_sides_of_the_swap() {
         let dir = tempdir().unwrap();
-        let journal = dir.path().join("index.journal");
-        let first = IndexUpdate::Create {
-            path: "/tmp/one.txt".to_string(),
-        };
-        let second = IndexUpdate::Delete {
-            path: "/tmp/two.txt".to_string(),
-        };
-        let first_line = serde_json::to_string(&first).unwrap();
-        let offset = first_line.len() as u64 + 1;
+        let root = tempdir().unwrap();
+        let seed = 0x55cafe;
+        println!("reconcile fixture seed {seed:#x}");
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let original = project.join("original");
+        std::fs::write(&original, "old").unwrap();
+        let state = Arc::new(RwLock::new(build_state(root.path(), dir.path())));
+        let events = Mutex::new(RebuildEvents::default());
+        let shutdown = AtomicBool::new(false);
+        let new_project = root.path().join(format!("renamed-{seed:x}"));
+
+        let indexed = rebuild_with(
+            &state,
+            &events,
+            &Mutex::new(()),
+            &shutdown,
+            |config| {
+                let snapshot = Scanner::new(config.clone()).scan()?;
+                assert!(state.read().unwrap().reconciling);
+                // Several overflow notices during the scan retain one next request.
+                for _ in 0..7 {
+                    events.lock().unwrap().request_reconcile();
+                }
+                let probe_started = std::time::Instant::now();
+                std::fs::rename(&project, &new_project)?;
+                std::fs::write(new_project.join("original"), "new content")?;
+                std::fs::hard_link(new_project.join("original"), new_project.join("alias"))?;
+                std::fs::write(new_project.join(".ignore"), "hidden\n")?;
+                std::fs::write(new_project.join("hidden"), "excluded")?;
+                crate::apply_watcher_updates(
+                    &state,
+                    vec![
+                        IndexUpdate {
+                            path: project,
+                            recursive: true,
+                        },
+                        IndexUpdate {
+                            path: new_project.clone(),
+                            recursive: true,
+                        },
+                    ],
+                    &shutdown,
+                    &events,
+                )?;
+                let live = state.read().unwrap();
+                let engine = QueryEngine::new(
+                    &live.snapshot.file_table,
+                    &live.snapshot.string_arena,
+                    &live.snapshot.trigram_index,
+                );
+                let matches = engine.search(&Query {
+                    term: "original".into(),
+                    limit: 10,
+                    scope: None,
+                    filter_scope: None,
+                });
+                assert!(matches
+                    .iter()
+                    .any(|hit| hit.path == new_project.join("original").to_string_lossy()));
+                assert!(probe_started.elapsed() < std::time::Duration::from_secs(2));
+                Ok(snapshot)
+            },
+            refresh_rebuilt,
+        )
+        .unwrap();
+        assert!(indexed.is_some());
+        assert!(!state
+            .read()
+            .unwrap()
+            .paths
+            .contains_key(original.to_string_lossy().as_ref()));
+
+        let after_swap = new_project.join(format!("after-{seed:x}"));
+        std::fs::write(&after_swap, "after the swap").unwrap();
+        // One event is missed in the overflow, while the subsequent edit is observed.
+        std::fs::write(new_project.join("missed"), "picked up by follow-up scan").unwrap();
+        crate::apply_watcher_updates(
+            &state,
+            vec![IndexUpdate {
+                path: after_swap.clone(),
+                recursive: false,
+            }],
+            &shutdown,
+            &events,
+        )
+        .unwrap();
+        assert!(state
+            .read()
+            .unwrap()
+            .paths
+            .contains_key(after_swap.to_string_lossy().as_ref()));
+        assert!(events.lock().unwrap().take_reconcile_request());
+        assert!(!events.lock().unwrap().take_reconcile_request());
+        assert!(
+            full_rebuild_from_disk(&state, &events, &Mutex::new(()), &shutdown)
+                .unwrap()
+                .is_some()
+        );
+
+        let current = state.read().unwrap();
+        let fresh = Scanner::new(current.config.clone()).scan().unwrap();
+        let expected: std::collections::BTreeMap<_, _> = fresh
+            .file_table
+            .iter()
+            .filter_map(|(id, meta)| {
+                Some((snapshot_path_for_id(&fresh, id)?, (meta.size, meta.mtime)))
+            })
+            .collect();
+        let actual: std::collections::BTreeMap<_, _> = current
+            .paths
+            .iter()
+            .map(|(path, &id)| {
+                let meta = current.snapshot.file_table.get(id).unwrap();
+                (path.as_str(), (meta.size, meta.mtime))
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn link_created_between_scanner_visits_updates_all_matching_paths() {
+        let seed = 0x55cafe;
+        println!("mid-scan hard-link fixture seed {seed:#x}");
+        let state_dir = tempdir().unwrap();
+        let left = tempdir().unwrap();
+        let right = tempdir().unwrap();
+        let source = left.path().join(format!("source-{seed:x}"));
+        let alias = right.path().join(format!("alias-{seed:x}"));
+        std::fs::write(&source, "single-link source").unwrap();
+        std::fs::write(&alias, "placeholder").unwrap();
+
+        let mut config = test_config(left.path(), state_dir.path());
+        config.index_roots.push(right.path().to_path_buf());
+        let visits = std::cell::Cell::new(0);
+        let snapshot = Scanner::new(config.clone())
+            .scan_until_cancelled(|| {
+                // The first root and its only file have been visited before the
+                // scanner starts on the second root and its pre-existing entry.
+                if visits.replace(visits.get() + 1) == 2 {
+                    std::fs::remove_file(&alias).unwrap();
+                    std::fs::hard_link(&source, &alias).unwrap();
+                }
+                false
+            })
+            .unwrap();
+        let state = Arc::new(RwLock::new(DaemonState::new(
+            config,
+            state_dir.path().join("index.bin"),
+            snapshot,
+        )));
+
         std::fs::write(
-            &journal,
-            format!(
-                "{first_line}\nnot-json\n{}\n\n",
-                serde_json::to_string(&second).unwrap()
-            ),
+            &alias,
+            "size changed through an alias created during the scan",
+        )
+        .unwrap();
+        crate::apply_watcher_updates(
+            &state,
+            vec![IndexUpdate {
+                path: alias.clone(),
+                recursive: false,
+            }],
+            &AtomicBool::new(false),
+            &Mutex::new(RebuildEvents::default()),
         )
         .unwrap();
 
-        let mut applied = Vec::new();
-        let count = apply_journal_from_offset(&journal, offset, |update| applied.push(update));
-        assert_eq!(count, 1);
-        assert!(matches!(applied[0], IndexUpdate::Delete { .. }));
+        let current = state.read().unwrap();
+        let fresh = Scanner::new(current.config.clone()).scan().unwrap();
+        for (id, meta) in fresh.file_table.iter() {
+            let path = snapshot_path_for_id(&fresh, id).unwrap();
+            let live = current
+                .snapshot
+                .file_table
+                .get(current.paths[path])
+                .unwrap();
+            assert_eq!((live.size, live.mtime), (meta.size, meta.mtime), "{path}");
+        }
+    }
 
-        truncate_journal(&journal).unwrap();
-        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+    #[test]
+    fn memory_estimate_counts_path_tree_nodes_and_link_group_storage() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let original = root.path().join("original");
+        std::fs::write(&original, "contents").unwrap();
+        std::fs::hard_link(original, root.path().join("alias")).unwrap();
+        let mut state = build_state(root.path(), directory.path());
+
+        let total = state.estimated_state_allocated_bytes();
+        let group = state.hard_links.values_mut().next().unwrap();
+        let capacity = group.capacity();
+        *group = HashSet::new();
+        let without_group = state.estimated_state_allocated_bytes();
+        assert!(total - without_group >= (capacity * std::mem::size_of::<FileId>()) as u64);
+
+        let path_count = state.paths.len();
+        state.paths.clear();
+        let without_tree = state.estimated_state_allocated_bytes();
+        assert!(
+            without_group - without_tree
+                > (path_count * std::mem::size_of::<(String, FileId)>()) as u64
+        );
+    }
+
+    #[test]
+    fn rebuild_queue_caps_unique_paths_and_replaces_overflow_with_rescan() {
+        let mut events = RebuildEvents {
+            pending: Some(RebuildChanges::default()),
+            ..RebuildEvents::default()
+        };
+        let batch: Vec<_> = (0..=REBUILD_EVENT_CAPACITY)
+            .map(|i| IndexUpdate {
+                path: format!("fixture-{i}.txt").into(),
+                recursive: false,
+            })
+            .collect();
+        events.remember(&batch[..1]);
+        events.remember(&batch[..REBUILD_EVENT_CAPACITY]);
+        assert!(!events.pending.as_ref().unwrap().overflowed);
+        events.remember(&batch[REBUILD_EVENT_CAPACITY..]);
+        events.remember(&batch);
+        let pending = events.pending.take().unwrap();
+        assert!(pending.overflowed);
+        assert_eq!(pending.paths.len(), REBUILD_EVENT_CAPACITY);
+        assert!(events.take_reconcile_request());
+        assert!(!events.take_reconcile_request());
+    }
+
+    #[test]
+    fn failed_reconciliation_keeps_the_consumed_overflow_request_pending() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let state = Arc::new(RwLock::new(build_state(root.path(), directory.path())));
+        let events = Mutex::new(RebuildEvents::default());
+        let shutdown = AtomicBool::new(false);
+
+        events.lock().unwrap().request_reconcile();
+        assert!(events.lock().unwrap().take_reconcile_request());
+        let result = rebuild_with(
+            &state,
+            &events,
+            &Mutex::new(()),
+            &shutdown,
+            |_| {
+                Err(vicaya_core::Error::Scanner(
+                    "injected transient failure".into(),
+                ))
+            },
+            refresh_rebuilt,
+        );
+        assert!(result.is_err());
+        assert!(!state.read().unwrap().reconciling);
+        assert!(events.lock().unwrap().take_reconcile_request());
+        assert!(!events.lock().unwrap().take_reconcile_request());
+    }
+
+    #[test]
+    fn initial_index_publishes_when_the_rebuild_queue_overflows() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let initial = root.path().join("initial");
+        let during_scan = root.path().join("during-scan");
+        let removed = root.path().join("removed-during-scan");
+        let reused = root.path().join("reused");
+        let replaced = root.path().join("replaced");
+        let destination = root.path().join("destination");
+        let source = root.path().join("source");
+        std::fs::write(&initial, "from the fresh walk").unwrap();
+        std::fs::write(&removed, "must disappear").unwrap();
+        std::fs::write(&reused, "first contents").unwrap();
+        std::fs::create_dir_all(&replaced).unwrap();
+        std::fs::write(replaced.join("child"), "").unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("child"), "must move").unwrap();
+        let config = test_config(root.path(), directory.path());
+        let mut initial_state = DaemonState::new(
+            config,
+            directory.path().join("index.bin"),
+            IndexSnapshot::empty(),
+        );
+        initial_state.initializing = true;
+        let state = Arc::new(RwLock::new(initial_state));
+        let events = Mutex::new(RebuildEvents::default());
+        let shutdown = AtomicBool::new(false);
+
+        let result = rebuild_with(
+            &state,
+            &events,
+            &Mutex::new(()),
+            &shutdown,
+            |config| {
+                let snapshot = Scanner::new(config.clone()).scan()?;
+                for start in (0..2 * REBUILD_EVENT_CAPACITY).step_by(256) {
+                    let paths: Vec<_> = (start..start + 256)
+                        .map(|n| IndexUpdate {
+                            path: root.path().join(format!("transient-{n}")),
+                            recursive: false,
+                        })
+                        .collect();
+                    crate::apply_watcher_updates(&state, paths, &shutdown, &events)?;
+                }
+                let apply = |paths| crate::apply_watcher_updates(&state, paths, &shutdown, &events);
+                std::fs::remove_file(&removed)?;
+                std::fs::remove_file(&reused)?;
+                std::fs::remove_dir_all(&replaced)?;
+                apply(vec![
+                    IndexUpdate {
+                        path: removed.clone(),
+                        recursive: false,
+                    },
+                    IndexUpdate {
+                        path: reused.clone(),
+                        recursive: false,
+                    },
+                    IndexUpdate {
+                        path: replaced.clone(),
+                        recursive: true,
+                    },
+                    IndexUpdate {
+                        path: destination.join("child"),
+                        recursive: false,
+                    },
+                ])?;
+                std::fs::write(&during_scan, "arrived after the walk")?;
+                std::fs::write(&reused, "latest contents")?;
+                std::fs::write(&replaced, "now a file")?;
+                std::fs::rename(&source, &destination)?;
+                apply(vec![
+                    IndexUpdate {
+                        path: during_scan.clone(),
+                        recursive: false,
+                    },
+                    IndexUpdate {
+                        path: reused.clone(),
+                        recursive: false,
+                    },
+                    IndexUpdate {
+                        path: replaced.clone(),
+                        recursive: false,
+                    },
+                    IndexUpdate {
+                        path: source.clone(),
+                        recursive: true,
+                    },
+                    IndexUpdate {
+                        path: destination.clone(),
+                        recursive: true,
+                    },
+                ])?;
+                Ok(snapshot)
+            },
+            |_, _, _| panic!("first publication walked the filesystem again"),
+        )
+        .unwrap();
+
+        assert!(result.is_some(), "the first index was discarded");
+        let state = state.read().unwrap();
+        assert!(!state.initializing);
+        assert!(state.paths.contains_key(initial.to_string_lossy().as_ref()));
+        assert!(state
+            .paths
+            .contains_key(during_scan.to_string_lossy().as_ref()));
+        assert!(
+            !state.paths.contains_key(removed.to_str().unwrap()),
+            "late deletion was lost"
+        );
+        assert!(!state
+            .paths
+            .contains_key(replaced.join("child").to_str().unwrap()));
+        assert!(!state
+            .paths
+            .contains_key(source.join("child").to_str().unwrap()));
+        let file = |path: &Path| {
+            state
+                .snapshot
+                .file_table
+                .get(state.paths[path.to_str().unwrap()])
+                .unwrap()
+        };
+        assert_eq!(file(&reused).size, 15);
+        assert_eq!(file(&replaced).size, 10);
+        assert_eq!(file(&destination.join("child")).size, 9);
+        assert!(!events.lock().unwrap().take_reconcile_request());
+    }
+
+    #[test]
+    fn startup_overlay_ceiling_publishes_and_reports_catching_up_until_retry() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let file = root.path().join("late-file");
+        let config = test_config(root.path(), directory.path());
+        let mut initial = DaemonState::new(
+            config,
+            directory.path().join("index.bin"),
+            IndexSnapshot::empty(),
+        );
+        initial.initializing = true;
+        let state = Arc::new(RwLock::new(initial));
+        let events = Mutex::new(RebuildEvents {
+            startup_budget_override: Some(1),
+            ..RebuildEvents::default()
+        });
+        let shutdown = AtomicBool::new(false);
+        assert!(rebuild_with(
+            &state,
+            &events,
+            &Mutex::new(()),
+            &shutdown,
+            |config| {
+                let snapshot = Scanner::new(config.clone()).scan()?;
+                std::fs::write(&file, "beyond the startup safety ceiling")?;
+                crate::apply_watcher_updates(
+                    &state,
+                    vec![IndexUpdate {
+                        path: file.clone(),
+                        recursive: false,
+                    }],
+                    &shutdown,
+                    &events,
+                )?;
+                Ok(snapshot)
+            },
+            |_, _, _| panic!("first publication walked the filesystem again"),
+        )
+        .unwrap()
+        .is_some());
+        assert!(!state.read().unwrap().initializing);
+        assert!(state.read().unwrap().reconciling);
+        assert!(events.lock().unwrap().take_immediate_reconcile());
+        assert!(!events.lock().unwrap().take_immediate_reconcile());
+        assert!(events.lock().unwrap().take_reconcile_request());
+        assert!(
+            full_rebuild_from_disk(&state, &events, &Mutex::new(()), &shutdown)
+                .unwrap()
+                .is_some()
+        );
+        let state = state.read().unwrap();
+        assert!(!state.reconciling);
+        assert!(state.paths.contains_key(file.to_str().unwrap()));
+    }
+
+    #[test]
+    #[ignore = "manual measurement on 100,000 synthetic in-memory scopes"]
+    fn measures_large_startup_overlay_publication() {
+        fn resident_bytes() -> usize {
+            let pid = std::process::id().to_string();
+            let result = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap()
+                * 1024
+        }
+
+        vicaya_core::logging::init();
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let config = test_config(root.path(), directory.path());
+        let mut initial = DaemonState::new(
+            config,
+            directory.path().join("index.bin"),
+            IndexSnapshot::empty(),
+        );
+        initial.initializing = true;
+        let prefix = root
+            .path()
+            .join("synthetic-path-component")
+            .join("nested-synthetic-directory");
+        let count = 100_000;
+        let entry = |number| prefix.join(format!("synthetic-startup-entry-{number:06}.txt"));
+        for number in 0..count {
+            let path = entry(number);
+            initial.apply_prepared_update(PreparedIndexUpdate::Upsert(PreparedFileMeta {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                size: 20,
+                mtime: 1,
+                dev: 1,
+                ino: number as u64,
+                linked: false,
+            }));
+        }
+        let state = Arc::new(RwLock::new(initial));
+        let events = Mutex::new(RebuildEvents::default());
+        let shutdown = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let indexed = rebuild_with(
+            &state, &events, &Mutex::new(()), &shutdown,
+            |_| {
+                let before = resident_bytes();
+                for number in 0..count {
+                    events.lock().unwrap().remember(&[IndexUpdate { path: entry(number), recursive: false }]);
+                }
+                let measured = resident_bytes().saturating_sub(before);
+                println!(
+                    "{count} scopes, {} path bytes, {:.1} resident bytes per scope, {} charged bytes per scope",
+                    entry(0).as_os_str().len(), measured as f64 / count as f64, startup_scope_bytes(&entry(0))
+                );
+                Ok(IndexSnapshot::empty())
+            },
+            |_, _, _| panic!("first publication walked the filesystem again"),
+        ).unwrap();
+        assert_eq!(indexed, Some(count));
+        println!("100k overlay total elapsed: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn busy_rebuild_publishes_the_latest_live_paths_without_an_empty_queue() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let original = project.join("original");
+        std::fs::write(&original, "starts in the snapshot").unwrap();
+        let config = test_config(root.path(), directory.path());
+        let initial = DaemonState::new(
+            config,
+            directory.path().join("index.bin"),
+            IndexSnapshot::empty(),
+        );
+        let state = Arc::new(RwLock::new(initial));
+        let events = Mutex::new(RebuildEvents::default());
+        let shutdown = AtomicBool::new(false);
+        let newest = project.join("latest");
+        let apply = || {
+            crate::apply_watcher_updates(
+                &state,
+                vec![IndexUpdate {
+                    path: project.clone(),
+                    recursive: true,
+                }],
+                &shutdown,
+                &events,
+            )
+        };
+        let mut pass = 0;
+        let result = rebuild_with(
+            &state,
+            &events,
+            &Mutex::new(()),
+            &shutdown,
+            |config| {
+                let snapshot = Scanner::new(config.clone()).scan()?;
+                std::fs::write(&newest, "begins after the initial walk")?;
+                apply()?;
+                Ok(snapshot)
+            },
+            |rebuilt, paths, cancelled| {
+                refresh_rebuilt(rebuilt, paths, cancelled)?;
+                pass += 1;
+                if pass == REBUILD_CATCH_UP_PASSES {
+                    std::fs::remove_file(&original)?;
+                }
+                std::fs::write(&newest, "x".repeat(pass))?;
+                apply()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(pass, REBUILD_CATCH_UP_PASSES);
+        assert!(
+            result.is_some(),
+            "the busy directory prevented index publication"
+        );
+        let config = state.read().unwrap().config.clone();
+        let fresh = Scanner::new(config.clone()).scan().unwrap();
+        let expected = DaemonState::new(config, directory.path().join("index.bin"), fresh);
+        let current = state.read().unwrap();
+        assert!(!current.initializing);
+        assert_eq!(
+            current.paths.keys().collect::<Vec<_>>(),
+            expected.paths.keys().collect::<Vec<_>>()
+        );
+        let path = newest.to_str().unwrap();
+        let size = |state: &DaemonState| {
+            state
+                .snapshot
+                .file_table
+                .get(state.paths[path])
+                .unwrap()
+                .size
+        };
+        assert_eq!(size(&current), size(&expected));
+    }
+
+    #[test]
+    fn deleting_from_overlapping_roots_removes_every_search_entry_for_the_path() {
+        let directory = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join("unique-deleted-file");
+        std::fs::write(&path, "").unwrap();
+        let mut config = test_config(root.path(), directory.path());
+        config.index_roots.push(nested);
+        let snapshot = Scanner::new(config.clone()).scan().unwrap();
+        let mut state = DaemonState::new(config, directory.path().join("index.bin"), snapshot);
+
+        std::fs::remove_file(&path).unwrap();
+        state.apply_update(IndexUpdate {
+            path: path.clone(),
+            recursive: false,
+        });
+        let engine = QueryEngine::new(
+            &state.snapshot.file_table,
+            &state.snapshot.string_arena,
+            &state.snapshot.trigram_index,
+        );
+        assert!(engine
+            .search(&Query {
+                term: "unique-deleted-file".into(),
+                limit: 10,
+                scope: None,
+                filter_scope: None,
+            })
+            .is_empty());
     }
 
     #[test]
@@ -1692,13 +2449,13 @@ mod tests {
 
         let files_indexed = full_rebuild_from_disk(
             &state,
-            &Arc::new(Mutex::new(())),
-            &Arc::new(Mutex::new(())),
+            &Mutex::new(RebuildEvents::default()),
+            &Mutex::new(()),
             &AtomicBool::new(false),
         )
         .unwrap();
 
-        assert!(files_indexed >= 1);
+        assert!(files_indexed.unwrap() >= 1);
         let state = state.read().unwrap();
         assert!(state.last_updated > 0);
         assert!(!state.reconciling);
@@ -1731,11 +2488,17 @@ mod tests {
 
         let state = Arc::new(RwLock::new(build_state(root.path(), vicaya_dir.path())));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let journal_lock = Arc::new(Mutex::new(()));
+        let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
         let rebuild_lock = Arc::new(Mutex::new(()));
         let socket = vicaya_dir.path().join("daemon.sock");
-        let server =
-            IpcServer::new(&socket, state, shutdown.clone(), journal_lock, rebuild_lock).unwrap();
+        let server = IpcServer::new(
+            &socket,
+            state,
+            shutdown.clone(),
+            rebuild_events,
+            rebuild_lock,
+        )
+        .unwrap();
 
         match server.handle_request(Request::Status) {
             Response::Status {
@@ -1796,11 +2559,17 @@ mod tests {
 
         let state = Arc::new(RwLock::new(build_state(root.path(), vicaya_dir.path())));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let journal_lock = Arc::new(Mutex::new(()));
+        let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
         let rebuild_lock = Arc::new(Mutex::new(()));
         let socket = vicaya_dir.path().join("daemon.sock");
-        let server =
-            IpcServer::new(&socket, state, shutdown.clone(), journal_lock, rebuild_lock).unwrap();
+        let server = IpcServer::new(
+            &socket,
+            state,
+            shutdown.clone(),
+            rebuild_events,
+            rebuild_lock,
+        )
+        .unwrap();
 
         assert!(matches!(
             server.handle_request(Request::SmritiRecord {
@@ -1894,19 +2663,26 @@ mod tests {
     }
 
     #[test]
-    fn scoped_file_id_cache_is_disabled_after_incremental_path_changes() {
+    fn scoped_file_ids_include_incremental_path_changes() {
         let vicaya_dir = tempdir().unwrap();
         let root = tempdir().unwrap();
         let mut state = build_state(root.path(), vicaya_dir.path());
 
         let new_file = root.path().join("new.txt");
         std::fs::write(&new_file, "new").unwrap();
-        state.apply_update(IndexUpdate::Create {
-            path: new_file.to_string_lossy().to_string(),
+        state.apply_update(IndexUpdate {
+            path: new_file.clone(),
+            recursive: false,
         });
 
-        assert!(state.path_order_dirty);
-        assert!(state.scoped_file_ids_up_to(root.path(), 10).is_none());
+        assert!(
+            state
+                .scoped_file_ids_up_to(root.path(), 10)
+                .unwrap()
+                .0
+                .len()
+                > 1
+        );
     }
 
     #[test]
@@ -1924,10 +2700,11 @@ mod tests {
 
         let state = Arc::new(RwLock::new(build_state(root.path(), vicaya_dir.path())));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let journal_lock = Arc::new(Mutex::new(()));
+        let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
         let rebuild_lock = Arc::new(Mutex::new(()));
         let socket = vicaya_dir.path().join("daemon.sock");
-        let server = IpcServer::new(&socket, state, shutdown, journal_lock, rebuild_lock).unwrap();
+        let server =
+            IpcServer::new(&socket, state, shutdown, rebuild_events, rebuild_lock).unwrap();
 
         match server.handle_request(Request::Search {
             query: "main.go".to_string(),
@@ -1958,11 +2735,17 @@ mod tests {
 
         let state = Arc::new(RwLock::new(build_state(root.path(), vicaya_dir.path())));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let journal_lock = Arc::new(Mutex::new(()));
+        let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
         let rebuild_lock = Arc::new(Mutex::new(()));
         let socket = vicaya_dir.path().join("daemon.sock");
-        let server =
-            IpcServer::new(&socket, state, shutdown.clone(), journal_lock, rebuild_lock).unwrap();
+        let server = IpcServer::new(
+            &socket,
+            state,
+            shutdown.clone(),
+            rebuild_events,
+            rebuild_lock,
+        )
+        .unwrap();
         let server_thread = std::thread::spawn(move || server.run().unwrap());
 
         let mut stream = UnixStream::connect(&socket).unwrap();
@@ -2025,11 +2808,17 @@ mod tests {
 
         let state = Arc::new(RwLock::new(build_state(root.path(), vicaya_dir.path())));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let journal_lock = Arc::new(Mutex::new(()));
+        let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
         let rebuild_lock = Arc::new(Mutex::new(()));
         let socket = vicaya_dir.path().join("daemon.sock");
-        let server =
-            IpcServer::new(&socket, state, shutdown.clone(), journal_lock, rebuild_lock).unwrap();
+        let server = IpcServer::new(
+            &socket,
+            state,
+            shutdown.clone(),
+            rebuild_events,
+            rebuild_lock,
+        )
+        .unwrap();
         let server_thread = std::thread::spawn(move || server.run().unwrap());
 
         let mut clients = Vec::new();

@@ -5,26 +5,63 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Hold the exclusive state-directory lock for the lifetime of an index writer.
+/// Hold the exclusive state-directory lock for its socket and PID lifetime.
 /// The lock file must stay at the same path even after its owner exits.
 pub fn try_claim_index() -> io::Result<Option<File>> {
     let directory = crate::paths::vicaya_dir();
     fs::create_dir_all(&directory)?;
-    let file = OpenOptions::new()
+    try_claim_lock(&directory.join("daemon.lock"))
+}
+
+/// Exclude other writers even when their state directories share this cache.
+pub fn claim_snapshot_directory(directory: &Path) -> crate::Result<File> {
+    try_claim_lock(&directory.join(".vicaya-index.lock"))?.ok_or_else(|| {
+        crate::Error::Config(format!(
+            "Snapshot directory {} is already owned by another process",
+            directory.display()
+        ))
+    })
+}
+
+fn try_claim_lock(path: &Path) -> io::Result<Option<File>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join("daemon.lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
+        .open(path)
+}
+
+fn when_idle(action: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+    let file = match open_lock_file(&crate::paths::vicaya_dir().join("daemon.lock")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            action()?;
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            action()?;
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
@@ -49,7 +86,11 @@ pub fn get_pid() -> Option<i32> {
 
 /// Ask this state directory's socket for status. An unresponsive socket is an error.
 pub fn status() -> crate::Result<Option<Response>> {
-    Ok(connect_for_status()?.map(|(_, response)| response))
+    let response = connect_for_status()?.map(|(_, response)| response);
+    if response.is_none() && !when_idle(remove_pid_file)? {
+        return Err(starting());
+    }
+    Ok(response)
 }
 
 /// Write the daemon PID to the PID file.
@@ -75,11 +116,23 @@ pub fn remove_pid_file() -> std::io::Result<()> {
 
 /// Start the daemon in the background.
 pub fn start_daemon() -> crate::Result<i32> {
-    if let Some(Response::Status { pid, .. }) = status()? {
-        if pid > 0 {
-            return Ok(pid);
-        }
-        return Err(crate::Error::Config("Daemon is already running".into()));
+    if let Some((
+        _,
+        Response::Status {
+            pid, initializing, ..
+        },
+    )) = connect_for_status()?
+    {
+        return if initializing {
+            wait_for_daemon_ready(None)
+        } else if pid > 0 {
+            Ok(pid)
+        } else {
+            Err(crate::Error::Config("Daemon is already running".into()))
+        };
+    }
+    if !when_idle(|| Ok(()))? {
+        return wait_for_daemon_ready(None);
     }
 
     // Find the vicaya-daemon binary
@@ -93,7 +146,7 @@ pub fn start_daemon() -> crate::Result<i32> {
         .process_group(0)
         .spawn()?;
 
-    wait_for_daemon_ready(&mut child)
+    wait_for_daemon_ready(Some(&mut child))
 }
 
 /// Stop the daemon gracefully.
@@ -103,6 +156,9 @@ pub fn stop_daemon() -> crate::Result<()> {
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
     let Some((mut connection, Response::Status { reconciling, .. })) = connect_for_status()? else {
+        if !when_idle(remove_pid_file)? {
+            return Err(starting());
+        }
         return Err(crate::Error::Config(
             "Daemon is not running. Run `vicaya daemon start` to start it.".into(),
         ));
@@ -124,7 +180,9 @@ pub fn stop_daemon() -> crate::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(if reconciling { 60 } else { 10 });
     while Instant::now() < deadline {
         match fs::symlink_metadata(&socket_path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && when_idle(|| Ok(()))? => {
+                return Ok(())
+            }
             Ok(meta) if socket_before.is_some_and(|before| before != (meta.dev(), meta.ino())) => {
                 return Ok(());
             }
@@ -146,8 +204,6 @@ fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            let _idle = try_claim_index()?.ok_or_else(starting)?;
-            remove_pid_file()?;
             return Ok(None);
         }
         Err(err) => return Err(unverified_daemon(err)),
@@ -160,39 +216,58 @@ fn connect_for_status() -> crate::Result<Option<(UnixStream, Response)>> {
     }
 }
 
-fn wait_for_daemon_ready(child: &mut Child) -> crate::Result<i32> {
+fn wait_for_daemon_ready(mut child: Option<&mut Child>) -> crate::Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        let exited = child.try_wait()?.is_some();
-        // The daemon writes its PID file before entering the IPC serve loop.
-        // Avoid the stale-file cleanup while this child is starting.
-        if let Ok(mut stream) = UnixStream::connect(crate::ipc::socket_path()) {
-            stream.set_read_timeout(Some(IPC_TIMEOUT))?;
-            stream.set_write_timeout(Some(IPC_TIMEOUT))?;
-            if let Ok(Response::Status {
-                pid,
-                startup_notice,
-                ..
-            }) = request(&mut stream, &Request::Status)
-            {
-                if pid > 0 {
+    let mut announced = false;
+    loop {
+        let child_alive = if let Some(child) = child.as_deref_mut() {
+            child.try_wait()?.is_none()
+        } else {
+            false
+        };
+        match connect_for_status()? {
+            Some((
+                _,
+                Response::Status {
+                    pid,
+                    initializing,
+                    startup_notice,
+                    ..
+                },
+            )) => {
+                if !announced {
                     if let Some(notice) = startup_notice {
                         eprintln!("{notice}");
+                        announced = true;
+                    } else if initializing {
+                        eprintln!("Building the initial index…");
+                        announced = true;
                     }
-                    // Another concurrent start may have bound the socket first.
-                    return Ok(pid);
                 }
-                if !exited {
-                    return Ok(child.id() as i32);
+                if !initializing {
+                    if pid > 0 {
+                        return Ok(pid);
+                    }
+                    if let Some(running_child) = child.as_deref().filter(|_| child_alive) {
+                        return Ok(running_child.id() as i32);
+                    }
+                    return Err(unverified_daemon("Socket did not report a daemon PID"));
+                }
+                // The daemon is answering while it scans. The pre-bind timeout
+                // does not apply to an initial scan with a live owner.
+            }
+            None => {
+                if !child_alive && when_idle(|| Ok(()))? {
+                    return Err(crate::Error::Config("Daemon exited during startup".into()));
+                }
+                if Instant::now() >= deadline {
+                    return Err(starting());
                 }
             }
-        }
-        if exited && try_claim_index()?.is_some() {
-            return Err(crate::Error::Config("Daemon exited during startup".into()));
+            _ => return Err(unverified_daemon("Socket did not return vicaya status")),
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(starting())
 }
 
 fn starting() -> crate::Error {
@@ -302,6 +377,50 @@ mod tests {
 
             // Cleanup
             remove_pid_file().unwrap();
+        });
+    }
+
+    #[test]
+    fn an_owner_without_a_socket_is_starting_and_its_pid_is_preserved() {
+        with_test_vicaya_dir(|dir| {
+            let owner = try_claim_index().unwrap().unwrap();
+            let inherited = owner.try_clone().unwrap();
+            write_pid(12345).unwrap();
+            assert!(status().unwrap_err().to_string().contains("index is busy"));
+            assert!(dir.join("daemon.pid").exists());
+            // A concurrently spawned test subprocess can still hold a duplicate
+            // descriptor before exec. Release this fixture's lock explicitly.
+            owner.unlock().unwrap();
+            drop(owner);
+            assert!(status().unwrap().is_none());
+            assert!(!dir.join("daemon.pid").exists());
+            drop(inherited);
+        });
+    }
+
+    #[test]
+    fn startup_waits_for_the_initial_index_after_the_socket_is_live() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+
+        with_test_vicaya_dir(|_| {
+            let listener = UnixListener::bind(crate::ipc::socket_path()).unwrap();
+            let server = std::thread::spawn(move || {
+                for initializing in [true, false] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = String::new();
+                    BufReader::new(&stream).read_line(&mut request).unwrap();
+                    assert!(matches!(Request::from_json(&request), Ok(Request::Status)));
+                    let response = serde_json::json!({
+                        "type": "status", "pid": 42, "indexed_files": 0,
+                        "trigram_count": 0, "arena_size": 0, "last_updated": 0,
+                        "initializing": initializing
+                    });
+                    writeln!(stream, "{response}").unwrap();
+                }
+            });
+            assert_eq!(wait_for_daemon_ready(None).unwrap(), 42);
+            server.join().unwrap();
         });
     }
 }

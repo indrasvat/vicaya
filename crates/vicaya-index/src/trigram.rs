@@ -84,7 +84,9 @@ impl TrigramIndex {
 
         for trigram in trigrams {
             if let Some(posting_list) = self.index.get_mut(&trigram) {
-                posting_list.retain(|&id| id != file_id);
+                if let Ok(position) = posting_list.binary_search(&file_id) {
+                    posting_list.remove(position);
+                }
                 if posting_list.is_empty() {
                     maybe_empty.push(trigram);
                 }

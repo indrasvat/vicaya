@@ -3,19 +3,24 @@
 mod ipc_server;
 
 use clap::Parser;
-use std::path::Path;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::{info, warn};
 use vicaya_core::{Config, Result};
-use vicaya_scanner::{IndexSnapshot, Scanner};
+use vicaya_scanner::IndexSnapshot;
 use vicaya_watcher::{FileWatcher, IndexUpdate};
 
 use crate::ipc_server::{
-    prepare_refresh, DaemonState, IpcServer, PreparedIndexUpdate, SharedState,
+    prepare_refresh, DaemonState, IpcServer, PreparedIndexUpdate, RebuildEvents, SharedState,
 };
 
 const WATCHER_APPLY_CHUNK_SIZE: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    static WATCHER_STATE_WRITE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[derive(Parser)]
 #[command(about = "Run the vicaya indexing daemon", disable_version_flag = true)]
@@ -34,24 +39,57 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let _owner = vicaya_core::daemon::try_claim_index()?.ok_or_else(|| {
-        vicaya_core::Error::Config("Index already owned by another process".into())
-    })?;
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    let _owner = loop {
+        if let Some(owner) = vicaya_core::daemon::try_claim_index()? {
+            break owner;
+        }
+        if std::time::Instant::now() >= lock_deadline {
+            return Err(vicaya_core::Error::Config(
+                "Index already owned by another process".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let socket_path = vicaya_core::ipc::socket_path();
+    // Older daemons do not hold daemon.lock. Check their socket before migrating
+    // the on-disk cache, just as we would before binding a new listener.
+    match UnixStream::connect(&socket_path) {
+        Ok(_) => return Err(vicaya_core::Error::Config("Daemon already running".into())),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
     vicaya_core::logging::init();
     info!("vicaya daemon starting...");
 
     // Load or create default config
     let config = load_config()?;
     config.ensure_index_dir()?;
+    let _snapshot_owner = vicaya_core::daemon::claim_snapshot_directory(&config.index_path)?;
+    if let Err(error) = IndexSnapshot::remove_abandoned_temps(&config.index_path) {
+        warn!("Could not clean up abandoned snapshots: {error}");
+    }
 
     let index_file = config.index_path.join("index.bin");
-    let journal_file = config.index_path.join("index.journal");
-    let watcher = FileWatcher::new(&config.index_roots)?;
+    let legacy_journal = config.index_path.join("index.journal");
+    if let Err(error) = std::fs::remove_file(&legacy_journal) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warn!(
+                "Could not remove obsolete journal {}: {error}",
+                legacy_journal.display()
+            );
+        }
+    }
+    let watcher = FileWatcher::new(config.clone())?;
 
     // Check if index exists, otherwise build it
     let mut startup_notice = None;
-    let (snapshot, had_index) = match IndexSnapshot::load(&index_file) {
-        Ok(snapshot) => (snapshot, true),
+    let (snapshot, initializing) = match IndexSnapshot::load(&index_file) {
+        Ok(snapshot) => (snapshot, false),
         Err(error) => {
             if !matches!(&error, vicaya_core::Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
             {
@@ -59,41 +97,30 @@ fn main() -> Result<()> {
                 eprintln!("{notice}");
                 startup_notice = Some(notice);
             }
-            let snapshot = Scanner::new(config.clone()).scan()?;
-            snapshot.save(&index_file)?;
-            (snapshot, false)
+            (IndexSnapshot::empty(), true)
         }
     };
 
-    info!("Index ready: {} files indexed", snapshot.file_table.len());
-
-    let mut initial_state = DaemonState::new(
-        config.clone(),
-        index_file.clone(),
-        journal_file.clone(),
-        snapshot,
-    );
-    initial_state.startup_notice = startup_notice;
-    let state: SharedState = Arc::new(RwLock::new(initial_state));
-
-    // Fresh scans are authoritative. Existing snapshots become live immediately;
-    // startup reconcile catches downtime changes and truncates any stale journal
-    // after the IPC socket is ready.
-    if !had_index {
-        clear_stale_journal(&journal_file)?;
+    if !initializing {
+        info!("Loaded {} index entries", snapshot.file_table.len());
     }
 
+    let mut initial_state = DaemonState::new(config.clone(), index_file.clone(), snapshot);
+    initial_state.startup_notice = startup_notice;
+    initial_state.initializing = initializing;
+    initial_state.reconciling = initializing;
+    let state: SharedState = Arc::new(RwLock::new(initial_state));
+
     let shutdown = Arc::new(AtomicBool::new(false));
-    let journal_lock = Arc::new(Mutex::new(()));
+    let rebuild_events = Arc::new(Mutex::new(RebuildEvents::default()));
     let rebuild_lock = Arc::new(Mutex::new(()));
 
-    // Start IPC server first to ensure single-instance semantics.
-    let socket_path = vicaya_core::ipc::socket_path();
+    // Bind only after the index and watcher are initialized.
     let server = IpcServer::new(
         &socket_path,
         Arc::clone(&state),
         Arc::clone(&shutdown),
-        Arc::clone(&journal_lock),
+        Arc::clone(&rebuild_events),
         Arc::clone(&rebuild_lock),
     )?;
 
@@ -103,10 +130,9 @@ fn main() -> Result<()> {
     // Start watcher thread
     let watcher_thread = start_watcher_thread(
         watcher,
-        config.clone(),
         Arc::clone(&state),
         Arc::clone(&shutdown),
-        Arc::clone(&journal_lock),
+        Arc::clone(&rebuild_events),
     )?;
 
     // Start reconciliation thread to catch up on missed updates during downtime.
@@ -114,9 +140,8 @@ fn main() -> Result<()> {
         config.clone(),
         Arc::clone(&state),
         Arc::clone(&shutdown),
-        Arc::clone(&journal_lock),
+        Arc::clone(&rebuild_events),
         Arc::clone(&rebuild_lock),
-        had_index,
     )?;
 
     info!("vicaya daemon running. Press Ctrl+C to stop.");
@@ -154,52 +179,26 @@ fn load_config() -> Result<Config> {
     }
 }
 
-fn clear_stale_journal(journal_file: &Path) -> Result<()> {
-    if !journal_file.exists() {
-        return Ok(());
-    }
-
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(journal_file)?;
-    drop(file);
-
-    info!(
-        "Discarded stale journal history after fresh index build: {}",
-        journal_file.display()
-    );
-    Ok(())
-}
-
 fn start_watcher_thread(
     mut watcher: FileWatcher,
-    config: Config,
     state: SharedState,
     shutdown: Arc<AtomicBool>,
-    journal_lock: Arc<Mutex<()>>,
+    rebuild_events: Arc<Mutex<RebuildEvents>>,
 ) -> Result<std::thread::JoinHandle<()>> {
-    let internal_dir = vicaya_core::paths::vicaya_dir();
-    let index_dir = config.index_path.clone();
-    let journal_file = config.index_path.join("index.journal");
-
     let handle = std::thread::spawn(move || {
         while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            let mut updates = watcher.poll_updates();
-
-            // Avoid feedback loops and indexing internal state.
-            updates.retain(|u| !is_internal_update(u, &internal_dir, &index_dir));
+            let batch = watcher.poll_updates();
+            if batch.needs_reconcile {
+                rebuild_events.lock().unwrap().request_reconcile();
+            }
+            let updates = batch.updates;
 
             if updates.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
 
-            let _guard = journal_lock.lock().unwrap();
-            if let Err(e) = append_journal(&journal_file, &updates) {
-                warn!("Failed to append journal: {}", e);
-            }
-            if let Err(error) = apply_watcher_updates(&state, updates, &shutdown) {
+            if let Err(error) = apply_watcher_updates(&state, updates, &shutdown, &rebuild_events) {
                 warn!("Could not refresh indexed paths: {error}");
             }
         }
@@ -214,14 +213,25 @@ fn apply_watcher_updates(
     state: &SharedState,
     updates: Vec<IndexUpdate>,
     shutdown: &AtomicBool,
+    rebuild_events: &Mutex<RebuildEvents>,
 ) -> Result<()> {
     let config = { state.read().unwrap().config.clone() };
-    let refresh = prepare_refresh(&config, updates, shutdown)?;
-    let updates = refresh.into_updates(&state.read().unwrap());
-    apply_watcher_updates_chunked(state, updates, WATCHER_APPLY_CHUNK_SIZE, |_| {
-        std::thread::yield_now();
-    });
-    Ok(())
+    loop {
+        let generation = rebuild_events.lock().unwrap().generation();
+        let refresh = prepare_refresh(&config, updates.iter().cloned(), shutdown)?;
+        let mut events = rebuild_events.lock().unwrap();
+        if events.generation() != generation {
+            // The snapshot changed during the walk. Refresh again against disk
+            // before applying metadata prepared for the previous generation.
+            continue;
+        }
+        events.remember(&updates);
+        let updates = refresh.into_updates(&state.read().unwrap());
+        apply_watcher_updates_chunked(state, updates, WATCHER_APPLY_CHUNK_SIZE, |_| {
+            std::thread::yield_now();
+        });
+        return Ok(());
+    }
 }
 
 fn apply_watcher_updates_chunked<F>(
@@ -237,12 +247,21 @@ fn apply_watcher_updates_chunked<F>(
 
     let mut chunks = 0;
     while updates.peek().is_some() {
-        {
-            let mut state = state.write().unwrap();
-            for update in updates.by_ref().take(chunk_size) {
-                state.apply_prepared_update(update);
+        let mut state = state.write().unwrap();
+        let acquired = std::time::Instant::now();
+        #[cfg(test)]
+        WATCHER_STATE_WRITE_HELD.set(true);
+        for update in updates.by_ref().take(chunk_size) {
+            state.apply_prepared_update(update);
+            if acquired.elapsed() >= std::time::Duration::from_millis(4) {
+                break;
             }
         }
+        let elapsed = acquired.elapsed();
+        drop(state);
+        #[cfg(test)]
+        WATCHER_STATE_WRITE_HELD.set(false);
+        tracing::debug!(target: "vicaya_watcher_timing", write_hold_us = elapsed.as_micros() as u64, "watcher applied index writes");
         chunks += 1;
         if updates.peek().is_some() {
             after_chunk(chunks);
@@ -254,66 +273,80 @@ fn start_reconcile_thread(
     config: Config,
     state: SharedState,
     shutdown: Arc<AtomicBool>,
-    journal_lock: Arc<Mutex<()>>,
+    rebuild_events: Arc<Mutex<RebuildEvents>>,
     rebuild_lock: Arc<Mutex<()>>,
-    had_index: bool,
 ) -> Result<std::thread::JoinHandle<()>> {
     let handle = std::thread::spawn(move || {
-        if had_index && !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            // Initial reconcile: discover pre-existing files that won't emit watcher events.
-            if let Err(e) = crate::ipc_server::full_rebuild_from_disk(
+        use std::time::{Duration, Instant};
+
+        let mut daily = Instant::now(); // Reconcile the startup cache immediately.
+        let mut pace = ReconcilePace::new(daily);
+        while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            let now = Instant::now();
+            let immediate = rebuild_events.lock().unwrap().take_immediate_reconcile();
+            if !immediate && !pace.ready(now) {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let requested = rebuild_events.lock().unwrap().take_reconcile_request();
+            if !immediate && !requested && now < daily {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            let result = crate::ipc_server::full_rebuild_from_disk(
                 &state,
-                &journal_lock,
+                &rebuild_events,
                 &rebuild_lock,
                 &shutdown,
-            ) {
-                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+            );
+            let finished = Instant::now();
+            pace.finish(now, finished);
+            daily = finished + next_reconcile_sleep(config.performance.reconcile_hour);
+
+            match result {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    info!("Filesystem changes outpaced reconciliation; queued another scan")
                 }
-                warn!("Initial reconcile failed: {}", e);
-                let mut state = state.write().unwrap();
-                state.reconciling = false;
-            }
-        }
-
-        // Scheduled daily reconciliation for resilience against missed watcher events.
-        loop {
-            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-
-            let sleep_for = next_reconcile_sleep(config.performance.reconcile_hour);
-            let mut slept = std::time::Duration::from_secs(0);
-            while slept < sleep_for {
-                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+                Err(error) => {
+                    if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    warn!("Reconciliation failed: {error}");
+                    if state.read().unwrap().initializing {
+                        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
                 }
-                let step = std::cmp::min(std::time::Duration::from_millis(250), sleep_for - slept);
-                std::thread::sleep(step);
-                slept += step;
-            }
-
-            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-
-            if let Err(e) = crate::ipc_server::full_rebuild_from_disk(
-                &state,
-                &journal_lock,
-                &rebuild_lock,
-                &shutdown,
-            ) {
-                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                warn!("Scheduled reconcile failed: {}", e);
-                let mut state = state.write().unwrap();
-                state.reconciling = false;
             }
         }
     });
 
     Ok(handle)
+}
+
+struct ReconcilePace {
+    next_allowed: std::time::Instant,
+}
+
+impl ReconcilePace {
+    fn new(now: std::time::Instant) -> Self {
+        Self { next_allowed: now }
+    }
+
+    fn ready(&self, now: std::time::Instant) -> bool {
+        now >= self.next_allowed
+    }
+
+    fn finish(&mut self, started: std::time::Instant, finished: std::time::Instant) {
+        use std::time::Duration;
+        let cooldown = finished
+            .duration_since(started)
+            .saturating_mul(4)
+            .clamp(Duration::from_secs(2), Duration::from_secs(300));
+        self.next_allowed = finished + cooldown;
+    }
 }
 
 fn next_reconcile_sleep(reconcile_hour: u8) -> std::time::Duration {
@@ -347,58 +380,13 @@ fn next_reconcile_sleep(reconcile_hour: u8) -> std::time::Duration {
     delta.to_std().unwrap_or(std::time::Duration::from_secs(0))
 }
 
-fn append_journal(path: &Path, updates: &[vicaya_watcher::IndexUpdate]) -> std::io::Result<()> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    for update in updates {
-        let line = serde_json::to_string(update).unwrap_or_default();
-        if line.is_empty() {
-            continue;
-        }
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-    }
-    file.flush()?;
-    Ok(())
-}
-
-fn is_internal_update(
-    update: &vicaya_watcher::IndexUpdate,
-    internal_dir: &Path,
-    index_dir: &Path,
-) -> bool {
-    fn is_internal_path(path: &str, internal_dir: &Path, index_dir: &Path) -> bool {
-        let p = Path::new(path);
-        p.starts_with(internal_dir) || p.starts_with(index_dir)
-    }
-
-    match update {
-        vicaya_watcher::IndexUpdate::Create { path }
-        | vicaya_watcher::IndexUpdate::Modify { path }
-        | vicaya_watcher::IndexUpdate::Delete { path } => {
-            is_internal_path(path, internal_dir, index_dir)
-        }
-        vicaya_watcher::IndexUpdate::Move { from, to } => {
-            is_internal_path(from, internal_dir, index_dir)
-                && is_internal_path(to, internal_dir, index_dir)
-        }
-        IndexUpdate::Rescan { path } => path
-            .as_deref()
-            .is_some_and(|path| is_internal_path(path, internal_dir, index_dir)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use tempfile::tempdir;
     use vicaya_core::config::PerformanceConfig;
+    use vicaya_scanner::Scanner;
 
     fn test_config(root: &Path, vicaya_dir: &Path) -> Config {
         Config {
@@ -423,7 +411,6 @@ mod tests {
         Arc::new(RwLock::new(DaemonState::new(
             config,
             vicaya_dir.join("index.bin"),
-            vicaya_dir.join("journal.log"),
             snapshot,
         )))
     }
@@ -443,15 +430,6 @@ mod tests {
         })
     }
 
-    fn public_indexed_count(state: &DaemonState) -> usize {
-        state.path_to_id.len()
-            + state
-                .path_hash_collisions
-                .values()
-                .map(|ids| ids.len())
-                .sum::<usize>()
-    }
-
     #[test]
     fn watcher_updates_release_state_lock_between_chunks() {
         let vicaya_dir = tempdir().unwrap();
@@ -466,11 +444,13 @@ mod tests {
         let refresh = prepare_refresh(
             &state.read().unwrap().config,
             vec![
-                IndexUpdate::Create {
-                    path: first.to_string_lossy().to_string(),
+                IndexUpdate {
+                    path: first.clone(),
+                    recursive: false,
                 },
-                IndexUpdate::Create {
-                    path: second.to_string_lossy().to_string(),
+                IndexUpdate {
+                    path: second.clone(),
+                    recursive: false,
                 },
             ],
             &AtomicBool::new(false),
@@ -495,7 +475,7 @@ mod tests {
             .unwrap();
         {
             let state = state.read().unwrap();
-            assert!(public_indexed_count(&state) >= 1);
+            assert!(!state.paths.is_empty());
         }
         resume_tx.send(()).unwrap();
         worker.join().unwrap();
@@ -506,37 +486,99 @@ mod tests {
     }
 
     #[test]
-    fn internal_update_filter_rejects_vicaya_state_paths() {
-        let internal_dir = Path::new("/tmp/vicaya");
-        let index_dir = Path::new("/tmp/vicaya/index");
-        let indexed_path = "/tmp/repo/src/main.rs".to_string();
-        let internal_path = "/tmp/vicaya/daemon.sock".to_string();
-        let index_path = "/tmp/vicaya/index/index.journal".to_string();
+    fn first_notification_for_a_new_hard_link_does_not_walk_under_the_write_lock() {
+        let vicaya_dir = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let original = root.path().join("original");
+        let alias = root.path().join("alias");
+        std::fs::write(&original, "initial").unwrap();
+        let state = build_state(root.path(), vicaya_dir.path());
+        std::fs::hard_link(&original, &alias).unwrap();
+        std::fs::write(&alias, "longer content").unwrap();
 
-        assert!(!is_internal_update(
-            &IndexUpdate::Modify { path: indexed_path },
-            internal_dir,
-            index_dir
-        ));
-        assert!(is_internal_update(
-            &IndexUpdate::Modify {
-                path: internal_path
-            },
-            internal_dir,
-            index_dir
-        ));
-        assert!(is_internal_update(
-            &IndexUpdate::Create { path: index_path },
-            internal_dir,
-            index_dir
-        ));
-        assert!(!is_internal_update(
-            &IndexUpdate::Move {
-                from: "/tmp/repo/a".to_string(),
-                to: "/tmp/vicaya/index/index.bin".to_string(),
-            },
-            internal_dir,
-            index_dir
-        ));
+        apply_watcher_updates(
+            &state,
+            vec![IndexUpdate {
+                path: alias.clone(),
+                recursive: false,
+            }],
+            &AtomicBool::new(false),
+            &Mutex::new(RebuildEvents::default()),
+        )
+        .unwrap();
+
+        let state = state.read().unwrap();
+        for path in [&original, &alias] {
+            let id = state.paths[&path.to_string_lossy().into_owned()];
+            assert_eq!(state.snapshot.file_table.get(id).unwrap().size, 14);
+        }
+    }
+
+    #[test]
+    fn a_sixty_second_scan_under_constant_overflow_uses_one_fifth_of_the_time() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pace = ReconcilePace::new(start);
+        let mut events = RebuildEvents::default();
+        let mut scan_ends = None;
+        let mut scanning = 0;
+        let mut starts = Vec::new();
+        for second in 0..1200 {
+            let now = start + Duration::from_secs(second);
+            events.request_reconcile();
+            if let Some(begin) = scan_ends
+                .filter(|&(_, end)| end == now)
+                .map(|(begin, _)| begin)
+            {
+                pace.finish(begin, now);
+                scan_ends = None;
+            }
+            if scan_ends.is_none() && pace.ready(now) && events.take_reconcile_request() {
+                starts.push(second);
+                scan_ends = Some((now, now + Duration::from_secs(60)));
+            }
+            if scan_ends.is_some() {
+                scanning += 1;
+            }
+        }
+        println!("60-second fake scans under continuous overflow: {scanning}/1200 seconds");
+        assert_eq!(starts, [0, 300, 600, 900]);
+        assert_eq!(scanning, 240);
+        assert!(events.take_reconcile_request());
+        assert!(!events.take_reconcile_request());
+
+        let vicaya_dir = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let state = build_state(root.path(), vicaya_dir.path());
+        state.write().unwrap().reconciling = true; // The fake scan is in flight.
+        let events = Mutex::new(events);
+        let needle = root.path().join("exact-path-during-scan");
+        let edit_started = Instant::now();
+        std::fs::write(&needle, "still searchable").unwrap();
+        apply_watcher_updates(
+            &state,
+            vec![IndexUpdate {
+                path: needle.clone(),
+                recursive: false,
+            }],
+            &AtomicBool::new(false),
+            &events,
+        )
+        .unwrap();
+        let state = state.read().unwrap();
+        let engine = vicaya_index::QueryEngine::new(
+            &state.snapshot.file_table,
+            &state.snapshot.string_arena,
+            &state.snapshot.trigram_index,
+        );
+        let results = engine.search(&vicaya_index::Query {
+            term: "exact-path-during-scan".to_string(),
+            limit: 1,
+            scope: None,
+            filter_scope: None,
+        });
+        assert!(state.reconciling);
+        assert_eq!(results[0].path, needle.to_string_lossy());
+        assert!(edit_started.elapsed() < Duration::from_secs(2));
     }
 }

@@ -160,7 +160,15 @@ fn run_app<B: ratatui::backend::Backend>(
         while let Ok(evt) = evt_rx.try_recv() {
             match evt {
                 WorkerEvent::Status { status } => {
-                    app.daemon_status = status;
+                    if update_daemon_status(app, status) {
+                        trigger_search(
+                            &cmd_tx,
+                            app,
+                            &mut search_id,
+                            &mut active_search_id,
+                            &mut last_search_sent_at,
+                        );
+                    }
                 }
                 WorkerEvent::SearchResults { id, results, error } => {
                     if id == active_search_id {
@@ -1099,6 +1107,21 @@ fn run_kriya_action(app: &mut AppState, id: crate::kriya::KriyaId) {
     }
 }
 
+fn update_daemon_status(app: &mut AppState, status: Option<crate::client::DaemonStatus>) -> bool {
+    let ready = status.as_ref().is_some_and(|status| !status.initializing);
+    let was_ready = app
+        .daemon_status
+        .as_ref()
+        .is_some_and(|status| !status.initializing);
+    app.daemon_status = status;
+    ready
+        && !was_ready
+        && !matches!(
+            app.view,
+            crate::state::ViewKind::Smriti | crate::state::ViewKind::Antarvicaya
+        )
+}
+
 fn trigger_search(
     cmd_tx: &mpsc::Sender<WorkerCommand>,
     app: &mut AppState,
@@ -1314,7 +1337,23 @@ mod tests {
             arena_size: 4_096,
             last_updated: 1_700_000_000,
             reconciling: true,
+            initializing: false,
         });
+    }
+
+    #[test]
+    fn ready_daemon_triggers_only_the_path_search_on_status_transition() {
+        let mut app = AppState::new();
+        apply_sample_status(&mut app);
+        let ready = app.daemon_status.take().unwrap();
+        let mut starting = ready.clone();
+        starting.initializing = true;
+        assert!(!update_daemon_status(&mut app, Some(starting.clone())));
+        assert!(update_daemon_status(&mut app, Some(ready.clone())));
+        assert!(!update_daemon_status(&mut app, Some(ready.clone())));
+        app.view = ViewKind::Smriti;
+        assert!(!update_daemon_status(&mut app, Some(starting)));
+        assert!(!update_daemon_status(&mut app, Some(ready)));
     }
 
     #[test]

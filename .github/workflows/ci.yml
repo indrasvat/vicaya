@@ -152,8 +152,11 @@ jobs:
         with:
           python-version: '3.14'
       - run: cargo build -p vicaya-cli -p vicaya-daemon
+      - run: cargo test -p vicaya-daemon --bin vicaya-daemon
+      - run: cargo test -p vicaya-watcher --lib
       - run: python scripts/test-live-index.py target/debug --lifecycle
       - run: python scripts/test-live-index.py target/debug
+      - run: python scripts/test-live-index.py target/debug --burst
 
   macos-build:
     name: Build (macOS ${{ matrix.target }})

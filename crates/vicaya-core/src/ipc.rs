@@ -95,6 +95,9 @@ pub enum Response {
         /// Whether the daemon is currently rebuilding/reconciling the index.
         #[serde(default)]
         reconciling: bool,
+        /// Whether the initial scan must finish before path searches can run.
+        #[serde(default)]
+        initializing: bool,
         /// Recovery message for the client that started this daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         startup_notice: Option<String>,
@@ -285,6 +288,7 @@ mod tests {
             state_allocated_bytes: 0,
             last_updated: 1234567890,
             reconciling: false,
+            initializing: false,
             startup_notice: None,
         };
         let json = status.to_json().unwrap();

@@ -13,6 +13,7 @@ pub struct ScannedFile {
     pub mtime: i64,
     pub dev: u64,
     pub ino: u64,
+    pub linked: bool,
 }
 
 /// Coalesced exact paths and subtrees to refresh with the normal walker.
@@ -79,33 +80,30 @@ impl Scanner {
     pub fn scan_until_cancelled(&self, cancelled: impl Fn() -> bool) -> Result<IndexSnapshot> {
         info!("Starting filesystem scan");
 
-        let mut file_table = FileTable::new();
-        let mut string_arena = StringArena::new();
-        let mut trigram_index = TrigramIndex::new();
+        let mut snapshot = IndexSnapshot::empty();
+        let roots = &self.config.index_roots;
+        let overlapping = roots.iter().enumerate().any(|(i, root)| {
+            roots[i + 1..]
+                .iter()
+                .any(|other| root.starts_with(other) || other.starts_with(root))
+        });
+        let mut seen = HashSet::new();
 
-        for root in &self.config.index_roots {
+        for root in roots {
             info!("Scanning root: {}", root.display());
             self.walk_root(root, None, &cancelled, |path, scanned| {
-                self.add_to_index(
-                    path,
-                    scanned,
-                    &mut file_table,
-                    &mut string_arena,
-                    &mut trigram_index,
-                );
+                if !overlapping || seen.insert(path.to_path_buf()) {
+                    Self::add_to_index(path, scanned, &mut snapshot);
+                }
             })?;
         }
 
         if cancelled() {
             return Err(vicaya_core::Error::Scanner("Scan cancelled".into()));
         }
-        info!("Scan complete: {} files indexed", file_table.len());
+        info!("Scan complete: {} files indexed", snapshot.file_table.len());
 
-        Ok(IndexSnapshot {
-            file_table,
-            string_arena,
-            trigram_index,
-        })
+        Ok(snapshot)
     }
 
     /// Visit selected entries using the same traversal and ignore rules as a full scan.
@@ -215,30 +213,17 @@ impl Scanner {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
-        let mtime = metadata
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-
         Some(ScannedFile {
             size: metadata.len(),
-            mtime,
+            mtime: metadata.mtime(),
             dev: metadata.dev(),
             ino: metadata.ino(),
+            linked: metadata.is_file() && metadata.nlink() > 1,
         })
     }
 
     /// Add a scanned file to the index structures.
-    fn add_to_index(
-        &self,
-        path: &Path,
-        file: ScannedFile,
-        file_table: &mut FileTable,
-        string_arena: &mut StringArena,
-        trigram_index: &mut TrigramIndex,
-    ) {
+    fn add_to_index(path: &Path, file: ScannedFile, snapshot: &mut IndexSnapshot) {
         let path_str = path.to_string_lossy();
         let name = path
             .file_name()
@@ -248,8 +233,8 @@ impl Scanner {
             return;
         }
 
-        let (path_offset, path_len) = string_arena.add(&path_str);
-        let (name_offset, name_len) = string_arena.add(&name);
+        let (path_offset, path_len) = snapshot.string_arena.add(&path_str);
+        let (name_offset, name_len) = snapshot.string_arena.add(&name);
 
         let meta = FileMeta {
             path_offset,
@@ -262,8 +247,11 @@ impl Scanner {
             ino: file.ino,
         };
 
-        let file_id = file_table.insert(meta);
-        trigram_index.add(file_id, &name);
+        let file_id = snapshot.file_table.insert(meta);
+        snapshot.trigram_index.add(file_id, &name);
+        if file.linked {
+            snapshot.linked_inodes.insert((file.dev, file.ino));
+        }
     }
 }
 
@@ -272,6 +260,8 @@ pub struct IndexSnapshot {
     pub file_table: FileTable,
     pub string_arena: StringArena,
     pub trigram_index: TrigramIndex,
+    /// Inodes reported as linked by at least one visit. The disk cache omits this set.
+    pub linked_inodes: HashSet<(u64, u64)>,
 }
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"VICAYA\0\0";
@@ -279,6 +269,32 @@ const SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_HEADER_LEN: u64 = 16;
 
 impl IndexSnapshot {
+    /// Empty state while the initial scan builds its replacement.
+    pub fn empty() -> Self {
+        Self {
+            file_table: FileTable::new(),
+            string_arena: StringArena::new(),
+            trigram_index: TrigramIndex::new(),
+            linked_inodes: HashSet::new(),
+        }
+    }
+
+    /// Remove abandoned temporary caches after acquiring exclusive index ownership.
+    pub fn remove_abandoned_temps(directory: &Path) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".vicaya-snapshot-")
+            {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Publish a complete, checksummed snapshot by atomically replacing the cache file.
     pub fn save(&self, path: &Path) -> Result<()> {
         use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -355,6 +371,7 @@ impl IndexSnapshot {
             file_table,
             string_arena,
             trigram_index,
+            linked_inodes: HashSet::new(),
         })
     }
 }
@@ -375,6 +392,21 @@ fn snapshot_checksum(mut reader: impl std::io::Read) -> std::io::Result<u32> {
 mod tests {
     use super::*;
     use vicaya_core::Config;
+
+    #[test]
+    fn files_with_pre_epoch_modification_times_remain_searchable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("archive.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+
+        let snapshot = Scanner::new(test_config(root.path(), true)).scan().unwrap();
+        assert!(indexed_names(&snapshot).contains(&"archive.txt".to_string()));
+    }
 
     fn make_scanner(exclusions: Vec<String>) -> Scanner {
         let config = Config {

@@ -18,10 +18,18 @@ impl Drop for DaemonChild {
     }
 }
 
-fn wait_for_socket(socket: &Path, timeout: Duration) {
+fn wait_until_ready(socket: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_ok() {
+        if UnixStream::connect(socket).is_ok()
+            && matches!(
+                ipc_request(socket, &Request::Status),
+                Response::Status {
+                    initializing: false,
+                    ..
+                }
+            )
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -86,7 +94,7 @@ fn daemon_search_filter_scope_restricts_results_before_limit() {
     );
 
     let socket = vicaya_dir.path().join("daemon.sock");
-    wait_for_socket(&socket, Duration::from_secs(10));
+    wait_until_ready(&socket, Duration::from_secs(10));
 
     let response = ipc_request(
         &socket,
