@@ -19,10 +19,18 @@ impl Drop for DaemonChild {
     }
 }
 
-fn wait_for_socket(socket: &Path, timeout: Duration) {
+fn wait_until_ready(socket: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_ok() {
+        if UnixStream::connect(socket).is_ok()
+            && matches!(
+                ipc_request(socket, &Request::Status),
+                Response::Status {
+                    initializing: false,
+                    ..
+                }
+            )
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -88,7 +96,7 @@ fn it_handles_large_search_responses_without_truncation() {
     );
 
     let socket = vicaya_dir.path().join("daemon.sock");
-    wait_for_socket(&socket, Duration::from_secs(10));
+    wait_until_ready(&socket, Duration::from_secs(10));
 
     let response = ipc_request(
         &socket,
@@ -162,7 +170,7 @@ fn it_rejects_oversized_requests_and_stays_responsive() {
     );
 
     let socket = vicaya_dir.path().join("daemon.sock");
-    wait_for_socket(&socket, Duration::from_secs(10));
+    wait_until_ready(&socket, Duration::from_secs(10));
 
     let mut malicious = UnixStream::connect(&socket).expect("Should connect malformed client");
     let oversized = vec![b'a'; MAX_IPC_MESSAGE_BYTES + 1];

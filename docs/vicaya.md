@@ -41,7 +41,7 @@ vicaya (विचय) is a macOS developer file finder that locates files and fo
 - [x] **Core Indexing Engine**
   - Full-disk initial scan (configurable roots) using a fast, parallel walker.
   - Repository-aware traversal honoring `.gitignore`, `.ignore`, and `.git/info/exclude` by default.
-  - Persistent file table + trigram index stored on disk (serialized snapshot + journal; mmap is a planned optimization).
+  - Persistent file table + trigram index stored on disk (versioned, checksummed snapshot; mmap is a planned optimization).
   - Trigram-based inverted index for ultra-fast substring search.
 - [x] **Live Update Engine**
   - FSEvents-based watcher that incrementally updates the index (macOS).
@@ -107,7 +107,7 @@ vicaya (विचय) is a macOS developer file finder that locates files and fo
   - `scanner` (initial crawl) is independent from `watcher` (FSEvents) and `index` (data structures).
 - **SOLID & Rust idioms**
   - Traits for pluggable backends (e.g., mock FS for tests vs real FS).
-  - Clear ownership for on-disk snapshot/journal and in-memory index.
+  - Clear ownership for on-disk snapshot and in-memory index.
 - **Open/Closed Principle**
   - Core index and file-table are closed to modification but open to new frontends (CLI, GUI) and filters (e.g., future content or tag plugins).
 - **Fail-Fast & Observable**
@@ -162,7 +162,7 @@ vicaya (विचय) is a macOS developer file finder that locates files and fo
    - `vicaya-daemon` applies a bounded local Smriti frecency boost to matching
      results when usage memory is enabled.
 4. **Reconciliation**
-   - Periodic "lightweight rescan" tasks from daemon (e.g., nightly) compare sampled filesystem snapshot vs index; queue fixes.
+   - The daemon reconciles against a full scan after restart and on its daily schedule. Live events refresh affected paths and subtrees.
 
 ---
 
@@ -305,7 +305,7 @@ defaults are applied in memory rather than rewriting the file.
 
 1. **File Table & String Arena (`vicaya-index`)**
    - Implement `StringArena`:
-     - Backed by a compact in-memory arena with a serialized snapshot + journal on disk (mmap is an optional future optimization).
+     - Backed by a compact in-memory arena with a checksummed snapshot on disk (mmap is an optional future optimization).
      - Store all path/basename strings as UTF-8 with offsets.
    - Implement `FileMeta` and `FileId`:
      - `FileId(u32 or u64)`.
@@ -368,7 +368,7 @@ defaults are applied in memory rather than rewriting the file.
 1. **FSEvents Integration (`vicaya-watcher`)**
    - Use `notify` (FSEvents backend on macOS).
    - Subscribe to all root directories from config.
-   - Persist incremental updates via an index journal for restart/self-healing.
+   - Reconcile the cached snapshot against a fresh scan after restart. Live events update memory, and rebuilds publish a new atomic snapshot.
 
 2. **Event Translation**
    - Define `IndexUpdate` enum: `Create`, `Modify`, `Delete`, `Move`.

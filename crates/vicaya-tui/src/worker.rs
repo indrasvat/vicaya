@@ -1076,6 +1076,8 @@ mod tests {
                                 state_allocated_bytes: 512,
                                 last_updated: 1_700_000_000,
                                 reconciling: false,
+                                startup_notice: None,
+                                initializing: false,
                             },
                             Request::Search { .. } => Response::SearchResults {
                                 results: vec![
@@ -1221,6 +1223,8 @@ mod tests {
                                             state_allocated_bytes: 512,
                                             last_updated: 1_700_000_000,
                                             reconciling: false,
+                                            startup_notice: None,
+                                            initializing: false,
                                         }
                                     }
                                     _ => Response::Ok,

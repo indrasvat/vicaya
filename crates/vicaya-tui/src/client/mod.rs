@@ -114,6 +114,8 @@ impl IpcClient {
                 state_allocated_bytes: _,
                 last_updated,
                 reconciling,
+                initializing,
+                ..
             } => Ok(DaemonStatus {
                 build,
                 indexed_files,
@@ -121,6 +123,7 @@ impl IpcClient {
                 arena_size,
                 last_updated,
                 reconciling,
+                initializing,
             }),
             Response::Error { message } => Err(anyhow::anyhow!("Status error: {}", message)),
             _ => Err(anyhow::anyhow!("Unexpected response")),
@@ -266,6 +269,7 @@ pub struct DaemonStatus {
     pub arena_size: usize,
     pub last_updated: i64,
     pub reconciling: bool,
+    pub initializing: bool,
 }
 
 #[cfg(test)]
@@ -422,6 +426,8 @@ mod tests {
             state_allocated_bytes: 16384,
             last_updated: 1_700_000_000,
             reconciling: true,
+            startup_notice: None,
+            initializing: true,
         };
         let handle = response_server(dir.path(), status_response);
         let mut client = IpcClient::new();
@@ -431,6 +437,7 @@ mod tests {
         assert_eq!(status.indexed_files, 42);
         assert_eq!(status.trigram_count, 777);
         assert!(status.reconciling);
+        assert!(status.initializing);
 
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("VICAYA_DIR", dir.path());
@@ -460,6 +467,8 @@ mod tests {
                 state_allocated_bytes: 16384,
                 last_updated: 1_700_000_000,
                 reconciling: false,
+                startup_notice: None,
+                initializing: false,
             },
         );
 

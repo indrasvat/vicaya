@@ -34,7 +34,7 @@ Latest coverage report: [Codecov dashboard](https://codecov.io/gh/indrasvat/vica
 - ✅ Trigram index and query engine
 - ✅ Parallel filesystem scanner
 - ✅ Unix socket IPC daemon (single-instance)
-- ✅ Live updates (FSEvents/notify) + index journal
+- ✅ Live folder updates (FSEvents/notify), including moves and renames
 - ✅ Startup + daily reconciliation (self-healing)
 - ✅ CLI + TUI interfaces
 
@@ -217,7 +217,9 @@ By default, vicaya stores state under `~/Library/Application Support/vicaya`:
 
 - `config.toml` (configuration)
 - `daemon.sock` (daemon IPC and lifecycle) and `daemon.pid` (PID record for compatibility)
-- `index/index.bin` / `index/index.journal` (snapshot + incremental updates)
+- `index/index.bin` (checksummed snapshot, rebuilt automatically when damaged or incompatible)
+- `daemon.lock` (exclusive ownership of this state directory)
+- `index/.vicaya-index.lock` (exclusive ownership of the configured snapshot directory)
 - `smriti.json` (local usage memory for frecency ranking)
 
 Use `VICAYA_DIR=/path/to/dir` to override the base directory (useful for tests and multi-instance setups).

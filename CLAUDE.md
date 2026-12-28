@@ -42,17 +42,17 @@ Rust workspace with 7 crates in `crates/`:
 vicaya-core     → Config, logging, error types, IPC protocol
 vicaya-index    → FileTable, StringArena, TrigramIndex, QueryEngine
 vicaya-scanner  → Parallel filesystem walker (walkdir), builds IndexSnapshot
-vicaya-watcher  → FSEvents wrapper (notify crate), emits IndexUpdate events
+vicaya-watcher  → FSEvents wrapper (notify crate), emits path refresh requests
 vicaya-daemon   → Background service: loads index, handles IPC, applies updates
 vicaya-cli      → CLI binary (`vicaya`): search, rebuild, daemon control, metrics
 vicaya-tui      → Terminal UI: streaming search results from daemon
 ```
 
-**Data flow**: Scanner builds initial index → Daemon loads and serves queries via Unix socket IPC → Watcher sends live updates → Daemon applies to in-memory index + journals to disk.
+**Data flow**: Scanner builds initial index → Daemon loads and serves queries via Unix socket IPC → Watcher sends live updates → Daemon refreshes the in-memory index and writes snapshots on full rebuild.
 
 **Key types**:
 - `IndexSnapshot` (scanner): serializable bundle of FileTable + StringArena + TrigramIndex
-- `IndexUpdate` (watcher): Create/Modify/Delete/Move events
+- `IndexUpdate` (watcher): File and subtree refresh requests
 - `DaemonState` (daemon): holds live index, handles queries and updates
 
 ## State Directory
@@ -61,7 +61,7 @@ Default: `~/Library/Application Support/vicaya/`
 - `config.toml` - configuration
 - `daemon.sock` / `daemon.pid` - IPC socket and process ID
 - `index/index.bin` - serialized index snapshot
-- `index/index.journal` - incremental updates (replayed on restart)
+- `daemon.lock` - exclusive index ownership
 
 Override with `VICAYA_DIR` environment variable.
 
@@ -94,7 +94,7 @@ The `docs/ARCHITECTURE.md` file contains comprehensive documentation of vicaya's
 - Update ARCHITECTURE.md when modifying core data structures (FileTable, TrigramIndex, DaemonState, etc.)
 - Update ARCHITECTURE.md when changing IPC protocol or message types
 - Update ARCHITECTURE.md when modifying daemon thread model or synchronization
-- Update ARCHITECTURE.md when changing persistence format (index.bin, journal)
+- Update ARCHITECTURE.md when changing persistence format (index.bin)
 - Update ARCHITECTURE.md when adding new crates to the workspace
 - Update diagrams when data flow changes significantly
 

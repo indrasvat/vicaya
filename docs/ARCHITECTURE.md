@@ -101,31 +101,16 @@ vicaya-core ─────┘  (leaf dependency — no workspace deps)
 
 ### Startup Sequence
 
-```
-1. Load config        ~/Library/Application Support/vicaya/config.toml
-         │
-         ▼
-2. Check index        index/index.bin exists?
-         │
-    ┌────┴────┐
-    │ Yes     │ No
-    ▼         ▼
-3a. Load    3b. Full scan
-    snapshot     via Scanner
-         │         │
-         └────┬────┘
-              ▼
-4. Replay journal     index/index.journal (line-delimited JSON)
-              │
-              ▼
-5. Init DaemonState   Arc<RwLock<DaemonState>>
-              │
-         ┌────┼────────────────┐
-         ▼    ▼                ▼
-6a. IPC  6b. Watcher      6c. Reconcile
-    Server    Thread           Thread
-    (main)    (spawn)          (spawn)
-```
+1. Claim the state-directory lock, load configuration and claim the snapshot
+   directory lock. Subscribe to file events before reading or building the
+   snapshot.
+2. Validate the snapshot header and checksum. Bind the socket with the loaded
+   cache, or with an empty state marked as initializing if the cache is missing,
+   damaged or incompatible.
+3. Scan immediately. Status and shutdown respond during the scan. The starting
+   CLI prints any recovery notice as soon as status is available and waits for
+   the first index before searching. On restart with a valid cache, queries
+   can use it while reconciliation catches up.
 
 ### Query Execution Flow
 
@@ -157,31 +142,13 @@ Client                    Daemon                      Index
 
 ### Live Update Flow
 
-```
-Filesystem Event (FSEvents via notify)
-         │
-         ▼
-┌─────────────────┐
-│  vicaya-watcher  │    Converts to IndexUpdate:
-│                  │    Create | Modify | Delete | Move
-└────────┬─────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Watcher Thread  │    1. Filter internal paths (vicaya state dir)
-│  (daemon)        │    2. Acquire journal_lock → append to journal
-│                  │    3. Acquire state.write() → apply_update()
-└──────────────────┘
-         │
-         ▼
-┌─────────────────┐
-│  DaemonState     │    Updates in-memory:
-│  .apply_update() │    - FileTable (add/modify/tombstone entries)
-│                  │    - StringArena (append new paths)
-│                  │    - TrigramIndex (update posting lists)
-│                  │    - path_to_id / inode_to_id maps
-└──────────────────┘
-```
+1. The watcher batches notifications and filters internal state paths.
+2. The daemon coalesces dirty paths and subtrees. The scanner walks only the
+   selected branches using the same ignore rules as a full scan.
+3. The daemon removes missing paths and upserts current entries in short write
+   batches. Search continues while the scanner reads the filesystem.
+4. During a rebuild, the daemon also queues dirty paths for the replacement
+   state. Ordinary updates write no index data to disk.
 
 ---
 
@@ -359,42 +326,17 @@ behavior while also supporting explicit subtree-restricted searches such as
 
 ### Thread Model
 
-The daemon runs three threads that share state via `Arc<RwLock<DaemonState>>`:
+The main thread accepts Unix socket connections and starts a worker for each
+client. The watcher polls every 50 ms when idle and refreshes the live state.
+A reconciliation thread starts an initial scan after loading an existing
+snapshot and schedules a daily scan. Manual rebuilds use the same scan and
+publication path.
 
-```
-┌────────────────────────────────────────────────────────┐
-│                    vicaya-daemon                        │
-│                                                        │
-│  Main Thread          Watcher Thread    Reconcile Thread│
-│  ┌──────────────┐    ┌──────────────┐  ┌─────────────┐│
-│  │ IPC Server   │    │ Poll FSEvents│  │ Startup     ││
-│  │              │    │ every 50ms   │  │  reconcile  ││
-│  │ Accept conn  │    │              │  │             ││
-│  │ Parse JSON   │    │ Filter self  │  │ Daily       ││
-│  │ Handle req   │    │  updates     │  │  rebuild    ││
-│  │ Send resp    │    │              │  │  (3 AM)     ││
-│  │              │    │ Journal +    │  │             ││
-│  │ read lock    │    │  apply       │  │ write lock  ││
-│  │ for queries  │    │              │  │ during      ││
-│  │              │    │ write lock   │  │  finalize   ││
-│  └──────────────┘    └──────────────┘  └─────────────┘│
-│         │                   │                │         │
-│         └───────────┬───────┴────────────────┘         │
-│                     ▼                                  │
-│         ┌──────────────────────┐                       │
-│         │ Arc<RwLock           │                       │
-│         │   <DaemonState>>    │                       │
-│         └──────────────────────┘                       │
-│                                                        │
-│  Synchronization primitives:                           │
-│  - RwLock<DaemonState>  multiple readers / one writer  │
-│  - Mutex<()> journal_lock   journal file writes        │
-│  - Mutex<()> rebuild_lock   serializes full rebuilds   │
-│  - AtomicBool shutdown      graceful shutdown signal   │
-│                                                        │
-│  Lock ordering: rebuild_lock → state.write → journal   │
-└────────────────────────────────────────────────────────┘
-```
+Search workers take a read lock on `DaemonState`. The watcher takes short
+write locks to apply prepared changes. The rebuild lock serializes full
+rebuilds. The rebuild event lock orders live refreshes and the catch-up swap.
+When both locks are needed, acquire the rebuild lock first, then the rebuild
+event lock and finally the state lock.
 
 ### DaemonState
 
@@ -402,22 +344,32 @@ The daemon runs three threads that share state via `Arc<RwLock<DaemonState>>`:
 struct DaemonState {
     config: Config,
     index_file: PathBuf,                          // index/index.bin
-    journal_file: PathBuf,                        // index/index.journal
     snapshot: IndexSnapshot,                      // In-memory index
-    path_hasher: RandomState,                     // Deterministic path hashing
-    path_to_id: HashMap<u64, FileId>,             // path_hash → FileId
-    path_hash_collisions: HashMap<u64, Vec<FileId>>,  // Collision overflow
+    paths: BTreeMap<String, FileId>,               // Ordered path index
+    hard_links: HashMap<(u64, u64), HashSet<FileId>>, // Shared metadata
     smriti_file: PathBuf,                         // smriti.json
     smriti: SmritiStore,                          // Local usage memory
-    inode_to_id: HashMap<(u64, u64), FileId>,     // (dev, ino) → FileId
     last_updated: i64,                            // Last update epoch seconds
     reconciling: bool,                            // True during rebuild
+    initializing: bool,                           // First index is still being built
 }
 ```
 
-The dual path map (`path_to_id` + `path_hash_collisions`) avoids allocating
-vectors for the common case where path hashes are unique, while still handling
-collisions correctly.
+The ordered path index finds exact paths and enumerates subtrees by prefix.
+The hard-link map shares size and modification time while each path retains
+its own search entry.
+
+The scanner records device and inode keys after any link count above one.
+Before publication, one pass fills those groups with every matching path ID.
+The map lives in memory. Live refreshes treat any linked observation in a
+batch as evidence for the whole group. One read-side pass locates already
+indexed peers for newly discovered keys before taking a write lock. The path
+writer registers linked IDs on insert and removes IDs on delete or identity
+changes. Rename and folder refresh use the same operations. After removals,
+groups with fewer than two indexed paths can be discarded and rediscovered
+on demand. A single stat showing one link leaves the group intact. Inode
+reuse can affect cached metadata until the next refresh. Only filesystem
+path refreshes can add or remove search entries.
 
 Smriti is local usage memory. The daemon records accepted user actions
 (`open`, `copy`, `reveal`, `print`, `enter`) through IPC, persists compact
@@ -441,45 +393,15 @@ store; unreadable state still degrades with a daemon warning so search and file
 actions continue to work. The feature can be disabled through
 `[smriti] enabled = false` or `VICAYA_NO_SMRITI=1`.
 
-### Journal Persistence
+### Snapshot Persistence
 
-The journal provides crash recovery by recording every `IndexUpdate` before
-applying it to memory:
-
-```
-┌──────────────────────────────────────────────────────────┐
-│                     Journal Lifecycle                     │
-│                                                          │
-│  Startup                                                 │
-│  ├── Load index.bin (snapshot)                           │
-│  └── Replay index.journal line by line                   │
-│       └── apply_update() for each entry                  │
-│                                                          │
-│  Runtime (watcher thread)                                │
-│  ├── Acquire journal_lock                                │
-│  ├── Append IndexUpdate as JSON line                     │
-│  ├── Release journal_lock                                │
-│  └── Acquire state.write() → apply_update()              │
-│                                                          │
-│  Rebuild (reconcile or manual)                           │
-│  ├── Scan filesystem → new IndexSnapshot                 │
-│  ├── Record journal offset before scan                   │
-│  ├── Acquire state.write() + journal_lock                │
-│  ├── Apply journal entries since offset (catch up)       │
-│  ├── Save new snapshot to index.bin                      │
-│  ├── Truncate journal                                    │
-│  └── Release locks                                       │
-└──────────────────────────────────────────────────────────┘
-```
-
-Journal format: newline-delimited JSON, one `IndexUpdate` per line.
-
-```json
-{"Create":{"path":"/Users/a/new_file.rs"}}
-{"Modify":{"path":"/Users/a/changed.rs"}}
-{"Delete":{"path":"/Users/a/removed.rs"}}
-{"Move":{"from":"/Users/a/old.rs","to":"/Users/a/new.rs"}}
-```
+`index/index.bin` is a cache containing the file table, string arena and
+trigram postings. Its header records the format version and payload CRC32.
+The writer flushes and syncs a temporary file in the index directory, renames
+it over the cache and syncs the parent directory. A process that dies before
+the rename leaves the previous snapshot usable. The next index owner removes
+abandoned temporary caches. The daemon also removes the obsolete journal
+from older releases.
 
 ### IPC Protocol
 
@@ -500,7 +422,7 @@ Communication uses newline-delimited JSON over a Unix domain socket
 | Variant | Fields | Purpose |
 |---|---|---|
 | `SearchResults` | results (vec) | Search matches with path, name, score, size, mtime |
-| `Status` | pid, build, indexed_files, trigram_count, arena_size, etc. | Daemon health and index stats |
+| `Status` | pid, build, indexed_files, trigram_count, arena_size, initializing, startup_notice, etc. | Daemon health and index stats |
 | `RebuildComplete` | files_indexed | Confirmation after rebuild |
 | `Ok` | — | Generic success (shutdown) |
 | `Error` | message | Error description |
@@ -510,89 +432,62 @@ that size. Search buffers grow with the candidates and matches found.
 
 ### Single-Instance Enforcement
 
-Before binding the socket, the daemon checks if an existing socket is
-connectable. If so, it exits with "Daemon already running". If the socket
-exists but is stale (not connectable), it removes it and binds fresh.
+The daemon and offline rebuilds hold exclusive locks on `daemon.lock` in
+the state directory and `.vicaya-index.lock` in the configured snapshot
+directory. The snapshot lock also protects cleanup and writes when different
+state directories use the same cache. The OS releases both locks when the
+owner exits. If the socket is absent while the state lock is held, a client
+reports that the index is busy. Once the socket is available, clients verify
+the daemon with `Status` and use the reported PID for display.
 
-The CLI uses `Status` at the current state directory's socket to check
-liveness and display the daemon-reported PID when available. A missing or
-refused socket allows stale PID file cleanup and a fresh auto-start. A socket
-that connects but fails to return valid status blocks start and upgrade.
-
-Stop verifies `Status` and requests `Shutdown` on the same connection, then
-waits for the socket to be unlinked. The daemon acknowledges shutdown before
-leaving the serve loop. It cancels an in-progress filesystem scan and lets
-any snapshot write already in progress finish. Using the same connection avoids a race
-between checking a PID and signaling a reused PID. The PID file and existing
-`Status` and `Shutdown` messages retain their formats for mixed versions.
-The client waits longer when the daemon reports reconciliation, including on
-older versions that need to finish the scan before exiting.
+Stop sends `Shutdown` on the same connection used for `Status`, then waits
+for the socket to disappear and the owner to release its lock. The daemon cancels a scan in progress and
+allows a snapshot write already underway to finish.
 
 ### Full Rebuild Process
 
-```
-1. Acquire rebuild_lock
-2. Set state.reconciling = true
-3. Record current journal file size (journal_offset)
-4. Scan filesystem via Scanner (may take minutes)
-5. Finalize under exclusive locks:
-   a. Swap new snapshot into state
-   b. Rebuild path_to_id and inode_to_id maps
-   c. Apply journal entries written since journal_offset
-   d. Save snapshot to index.bin
-   e. Truncate journal
-   f. Set state.reconciling = false
-6. Release all locks
-```
+1. Serialize rebuilds and start an in-memory queue before scanning.
+2. Build a fresh snapshot and publish its persistent cache while clients
+   continue reading the live state.
+3. Replay queued paths while the watcher keeps applying live updates.
+   During the first rebuild, copy queued scopes from the live index instead
+   of walking them on disk. After a bounded number of passes, copy any
+   remaining dirty scopes from the live index under the event barrier.
+4. Swap the replacement under the state write lock. A watcher walk that
+   overlaps the swap repeats its refresh against the new state. Retire the
+   old state off the query path.
 
-Step 5c is critical: the watcher thread continues recording events during the
-scan. These events are applied after the new snapshot is loaded so no updates
-are lost.
+A failed scan leaves one retry pending. If the queue overflows on a warm
+rebuild, keep serving the live index and retry. Startup retains scopes up to
+an estimated 64 MB budget. If the startup queue reaches that ceiling, publish
+with the buffered changes, report that the index is catching up, and bypass
+the cooldown for one immediate reconciliation.
 
 ---
 
 ## Filesystem Event Handling
 
-### Event Translation
+### Path Refresh
 
-The `vicaya-watcher` crate wraps the `notify` crate (which uses FSEvents on
-macOS) and translates raw filesystem events into `IndexUpdate` variants:
+The watcher uses `notify` (FSEvents on macOS). File events refresh their
+paths against the current filesystem. Folder moves, rename endpoints and
+permission changes refresh their subtrees. Each path has its own entry, so
+hard links coexist.
+Walks do not follow symlinks. A case-only rename is resolved against the
+names returned by the directory walk.
 
-| FSEvents Notification | IndexUpdate |
-|---|---|
-| Create | `Create { path }` |
-| Modify (content) | `Modify { path }` |
-| Remove | `Delete { path }` |
-| Rename (both paths available) | `Move { from, to }` |
-| Rename (one path, file exists) | `Modify { path }` |
-| Rename (one path, file gone) | `Delete { path }` |
-
-### Move Detection via Inodes
-
-File renames are notoriously hard to track because FSEvents may report just the
-old path, just the new path, or both. Vicaya uses `(device, inode)` tuples as
-the true file identity:
-
-```
-inode_to_id: HashMap<(u64, u64), FileId>
-
-Move scenario:
-1. File moves from /a/foo.rs → /b/foo.rs
-2. FSEvents may report:
-   - Delete /a/foo.rs + Create /b/foo.rs  (two events)
-   - or: Rename with both paths           (one event)
-3. On Create /b/foo.rs:
-   - Read inode of /b/foo.rs → (dev=1, ino=12345)
-   - Look up (1, 12345) in inode_to_id → existing FileId
-   - Update the entry in place (new path, same FileId)
-4. Result: no duplicate entries, stable FileId
-```
-
-### Internal Update Filtering
-
-The watcher thread filters out events from vicaya's own state directory and
-index path to prevent feedback loops (e.g., writing to the journal triggering
-a new event).
+Changes to an ignore file within an indexed root refresh the directory
+governed by those rules. Rules inherited from above a root take effect on
+the next full reconciliation.
+Missing roots are cleared from the index. The watcher checks each root's
+resolved path and identity and reattaches when either changes. Dropped events or a
+full notification queue request a background reconciliation. The watcher
+drops excluded paths before queueing and coalesces duplicate notifications
+into one refresh per path. It continues applying available path changes
+while the reconciler scans. Overflow leaves one pending reconciliation,
+including during a scan and its cooldown. The cooldown begins when the scan
+finishes and is four times its duration, bounded between two seconds and
+five minutes.
 
 ---
 
@@ -756,21 +651,6 @@ Neither layer alone is sufficient:
 - **Both together:** The TUI suppresses most redundant requests at source, and
   the worker catches any remaining bursts that slip through
 
-### Why inode-based identity?
-
-Path-based identity breaks on rename: a moved file appears as a delete + create,
-causing duplicate index entries or lost state. Inodes are stable across renames
-on the same filesystem, making `(device, inode)` a reliable identity key.
-The extra metadata cost (two u64 fields per file) is negligible compared to
-the robustness gained.
-
-### Why journal + snapshot instead of WAL-only?
-
-A write-ahead log alone would grow unboundedly and require full replay on
-every startup. The hybrid approach keeps startup fast (load snapshot, replay
-only recent journal entries) while still providing durability for incremental
-updates. The daily reconciliation resets the journal, bounding its size.
-
 ---
 
 ## Performance Characteristics
@@ -831,7 +711,7 @@ This document should be updated when:
 - Core data structures change (FileTable, StringArena, TrigramIndex, DaemonState)
 - IPC protocol or message types are added or modified
 - Daemon thread model changes (new threads, different synchronization)
-- Persistence format changes (index.bin encoding, journal format)
+- Persistence format changes (index.bin format)
 - New crates are added to the workspace
 - Query scoring algorithm changes
 - TUI debouncing or event loop timing changes

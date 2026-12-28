@@ -140,6 +140,24 @@ jobs:
             lcov.info
             coverage-summary.txt
 
+  macos-live-index:
+    name: Live index (macOS)
+    runs-on: macos-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: cargo build -p vicaya-cli -p vicaya-daemon
+      - run: cargo test -p vicaya-daemon --bin vicaya-daemon
+      - run: cargo test -p vicaya-watcher --lib
+      - run: python scripts/test-live-index.py target/debug --lifecycle
+      - run: python scripts/test-live-index.py target/debug
+      - run: python scripts/test-live-index.py target/debug --burst
+
   macos-build:
     name: Build (macOS ${{ matrix.target }})
     needs: lint

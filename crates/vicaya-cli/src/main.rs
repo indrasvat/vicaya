@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 use vicaya_core::ipc::{Request, Response};
 use vicaya_core::{Config, Result};
-use vicaya_scanner::Scanner;
+use vicaya_scanner::{IndexSnapshot, Scanner};
 
 use crate::ipc_client::IpcClient;
 
@@ -379,23 +379,7 @@ fn build_search_request(query: &str, limit: usize, scope: Option<&Path>) -> Resu
 }
 
 fn search(query: &str, limit: usize, format: &str, scope: Option<&Path>) -> Result<()> {
-    // Auto-start daemon if not running
-    if vicaya_core::daemon::status()?.is_none() {
-        if format == "json" {
-            eprintln!("Daemon is not running. Starting daemon...");
-        } else {
-            println!("Daemon is not running. Starting daemon...");
-        }
-        let pid = vicaya_core::daemon::start_daemon()?;
-        if format == "json" {
-            eprintln!("✓ Daemon started (PID: {})", pid);
-        } else {
-            println!("✓ Daemon started (PID: {})", pid);
-        }
-
-        // Wait a moment for daemon to initialize
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    ensure_daemon_ready(format == "json", true)?;
 
     let request = build_search_request(query, limit, scope)?;
 
@@ -468,10 +452,29 @@ fn rebuild(dry_run: bool) -> Result<()> {
                 }
             }
         }
+        return Err(vicaya_core::Error::Ipc(
+            "Daemon stopped before the rebuild request. Retry the rebuild.".into(),
+        ));
     }
 
+    let _owner = if dry_run {
+        None
+    } else {
+        Some(vicaya_core::daemon::try_claim_index()?.ok_or_else(|| {
+            vicaya_core::Error::Config(
+                "Index already owned by another process. Retry the rebuild.".into(),
+            )
+        })?)
+    };
     let config = load_config()?;
     config.ensure_index_dir()?;
+    let _snapshot_owner = if dry_run {
+        None
+    } else {
+        let owner = vicaya_core::daemon::claim_snapshot_directory(&config.index_path)?;
+        IndexSnapshot::remove_abandoned_temps(&config.index_path)?;
+        Some(owner)
+    };
 
     info!("Starting index rebuild...");
 
@@ -507,6 +510,8 @@ fn status(format: &str) -> Result<()> {
             state_allocated_bytes,
             last_updated,
             reconciling,
+            initializing,
+            startup_notice,
         } => {
             if format == "json" {
                 // JSON output
@@ -529,6 +534,8 @@ fn status(format: &str) -> Result<()> {
                         "state_allocated_bytes": state_allocated_bytes,
                         "last_updated": last_updated,
                         "reconciling": reconciling,
+                        "initializing": initializing,
+                        "startup_notice": startup_notice,
                     },
                     "metrics": {
                         "bytes_per_file": if indexed_files > 0 { arena_size / indexed_files } else { 0 },
@@ -575,7 +582,11 @@ fn status(format: &str) -> Result<()> {
                 );
 
                 if reconciling {
-                    let status_str = "running";
+                    let status_str = if initializing {
+                        "initial index build"
+                    } else {
+                        "running"
+                    };
                     let plain_line = format!("    Reconciliation: {:<33}", status_str);
                     assert_eq!(plain_line.len(), 53);
                     let status_line = format!("{:<33}", status_str)
@@ -784,19 +795,7 @@ fn status(format: &str) -> Result<()> {
 }
 
 fn smriti_command(action: SmritiActionCli) -> Result<()> {
-    let daemon_messages_to_stderr = smriti_daemon_messages_to_stderr(&action);
-    if vicaya_core::daemon::status()?.is_none() {
-        print_smriti_daemon_message(
-            daemon_messages_to_stderr,
-            "Daemon is not running. Starting daemon...",
-        );
-        let pid = vicaya_core::daemon::start_daemon()?;
-        print_smriti_daemon_message(
-            daemon_messages_to_stderr,
-            &format!("✓ Daemon started (PID: {})", pid),
-        );
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    ensure_daemon_ready(smriti_daemon_messages_to_stderr(&action), false)?;
 
     match action {
         SmritiActionCli::List {
@@ -885,7 +884,31 @@ fn smriti_daemon_messages_to_stderr(action: &SmritiActionCli) -> bool {
     )
 }
 
-fn print_smriti_daemon_message(to_stderr: bool, message: &str) {
+fn ensure_daemon_ready(messages_to_stderr: bool, needs_index: bool) -> Result<()> {
+    let absent = match vicaya_core::daemon::status() {
+        Ok(Some(Response::Status { initializing, .. })) if !needs_index || !initializing => {
+            return Ok(())
+        }
+        Ok(None) => true,
+        _ => false,
+    };
+    if absent {
+        print_daemon_message(
+            messages_to_stderr,
+            "Daemon is not running. Starting daemon...",
+        );
+    }
+    let pid = vicaya_core::daemon::start_daemon()?;
+    if absent {
+        print_daemon_message(
+            messages_to_stderr,
+            &format!("✓ Daemon started (PID: {pid})"),
+        );
+    }
+    Ok(())
+}
+
+fn print_daemon_message(to_stderr: bool, message: &str) {
     if to_stderr {
         eprintln!("{}", message);
     } else {
@@ -912,7 +935,13 @@ fn daemon_command(action: DaemonAction) -> Result<()> {
         DaemonAction::Start => {
             println!("Starting vicaya daemon...");
 
-            if vicaya_core::daemon::status()?.is_some() {
+            if matches!(
+                vicaya_core::daemon::status(),
+                Ok(Some(Response::Status {
+                    initializing: false,
+                    ..
+                }))
+            ) {
                 println!("✓ Daemon is already running");
                 return Ok(());
             }
@@ -956,10 +985,19 @@ fn daemon_command(action: DaemonAction) -> Result<()> {
                 arena_size,
                 last_updated,
                 reconciling,
+                initializing,
+                startup_notice,
                 ..
             }) = vicaya_core::daemon::status()?
             {
-                println!("✓ Daemon is running");
+                if initializing {
+                    println!("Daemon is building the initial index");
+                    if let Some(notice) = startup_notice {
+                        println!("  {notice}");
+                    }
+                } else {
+                    println!("✓ Daemon is running");
+                }
                 println!("  Socket: {}", vicaya_core::ipc::socket_path().display());
                 println!(
                     "  PID file: {}",

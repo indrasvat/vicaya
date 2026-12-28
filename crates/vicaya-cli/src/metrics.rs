@@ -156,7 +156,6 @@ struct DiskSnapshot {
     config_path: String,
     index_dir: String,
     index_file: FileSnapshot,
-    journal_file: FileSnapshot,
 }
 
 #[derive(Debug, Serialize)]
@@ -235,7 +234,6 @@ struct SnapshotContext {
     config_path: String,
     index_dir: String,
     index_file_path: PathBuf,
-    journal_file_path: PathBuf,
     pid_file: String,
     socket_path: String,
 }
@@ -258,7 +256,6 @@ fn build_snapshot_context() -> Result<SnapshotContext> {
         config_path: config_path.to_string_lossy().to_string(),
         index_dir: index_dir.to_string_lossy().to_string(),
         index_file_path: index_dir.join("index.bin"),
-        journal_file_path: index_dir.join("index.journal"),
         pid_file: vicaya_core::daemon::pid_file_path()
             .to_string_lossy()
             .to_string(),
@@ -277,7 +274,6 @@ fn collect_snapshot(mode: SnapshotMode, ctx: &SnapshotContext) -> Result<Metrics
         config_path: ctx.config_path.clone(),
         index_dir: ctx.index_dir.clone(),
         index_file: stat_file(&ctx.index_file_path),
-        journal_file: stat_file(&ctx.journal_file_path),
     };
 
     let mut notes = Vec::new();
@@ -302,6 +298,7 @@ fn collect_snapshot(mode: SnapshotMode, ctx: &SnapshotContext) -> Result<Metrics
                     state_allocated_bytes,
                     last_updated,
                     reconciling,
+                    ..
                 }) => {
                     daemon_build = Some(build);
                     if pid.is_none() && status_pid > 0 {
@@ -879,15 +876,9 @@ fn print_pretty_snapshot(snapshot: &MetricsSnapshot, padded: bool) {
     );
 
     let index_size = snapshot.disk.index_file.size_bytes;
-    let journal_size = snapshot.disk.journal_file.size_bytes;
     print_kv_line(
         "    index.bin:",
         &format_bytes_mb(index_size),
-        ValueStyle::Neutral,
-    );
-    print_kv_line(
-        "    index.journal:",
-        &format_bytes_mb(journal_size),
         ValueStyle::Neutral,
     );
 
@@ -1564,7 +1555,6 @@ mod tests {
                 config_path: "/tmp/vicaya/config.toml".to_string(),
                 index_dir: "/tmp/vicaya/index".to_string(),
                 index_file: file_snapshot("/tmp/vicaya/index/index.bin", true, 99_000),
-                journal_file: file_snapshot("/tmp/vicaya/index/index.journal", true, 1_024),
             },
             process: Some(process),
             derived,
@@ -1681,7 +1671,6 @@ TOTAL                             950.0M      2464K      2464K         0K      1
                 config_path: "/tmp/vicaya/config.toml".to_string(),
                 index_dir: "/tmp/vicaya/index".to_string(),
                 index_file: file_snapshot("/tmp/vicaya/index/index.bin", false, 0),
-                journal_file: file_snapshot("/tmp/vicaya/index/index.journal", false, 0),
             },
             process: None,
             derived: DerivedSnapshot::default(),

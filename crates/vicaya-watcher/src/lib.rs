@@ -1,282 +1,332 @@
-//! vicaya-watcher: FSEvents-based file watcher.
+//! Filesystem notifications for refreshing indexed paths.
 
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
-use tracing::{debug, info};
+use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
 use vicaya_core::Result;
 
-/// Events that update the index.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IndexUpdate {
-    /// A new file was created.
-    Create { path: String },
-    /// A file was modified.
-    Modify { path: String },
-    /// A file was deleted.
-    Delete { path: String },
-    /// A file was moved/renamed.
-    Move { from: String, to: String },
+const EVENT_CAPACITY: usize = 8192;
+const ROOT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Paths whose current contents should be checked, regardless of event order.
+#[derive(Debug, Clone)]
+pub struct IndexUpdate {
+    pub path: PathBuf,
+    pub recursive: bool,
 }
 
-/// File system watcher.
-pub struct FileWatcher {
+/// Bounded path changes and one notification-loss hint for the reconciler.
+pub struct WatchBatch {
+    pub updates: Vec<IndexUpdate>,
+    pub needs_reconcile: bool,
+}
+
+#[derive(Default)]
+struct Pending {
+    paths: BTreeMap<PathBuf, bool>,
+    needs_rescan: bool,
+}
+
+impl Pending {
+    fn insert(&mut self, path: PathBuf, recursive: bool) {
+        if let Some(current) = self.paths.get_mut(&path) {
+            *current |= recursive;
+        } else if self.paths.len() < EVENT_CAPACITY {
+            self.paths.insert(path, recursive);
+        } else {
+            self.needs_rescan = true;
+        }
+    }
+}
+
+struct Subscription {
     _watcher: RecommendedWatcher,
-    receiver: Receiver<notify::Result<Event>>,
+    pending: Arc<Mutex<Pending>>,
+}
+
+impl Subscription {
+    fn new(config: &vicaya_core::Config) -> Result<Self> {
+        let aliases: Vec<_> = config
+            .index_roots
+            .iter()
+            .filter_map(|root| Some((root.canonicalize().ok()?, root.clone())))
+            .collect();
+        let watch_paths: std::collections::BTreeSet<_> =
+            aliases.iter().map(|(real, _)| real.clone()).collect();
+        let internal_dir = vicaya_core::paths::vicaya_dir();
+        let index_dir = config.index_path.clone();
+        let exclusions = config.exclusions.clone();
+        let use_ignore_rules = config.respect_ignore_files;
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let receiver = Arc::clone(&pending);
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| {
+                let mut pending = receiver.lock().unwrap();
+                let Ok(event) = event else {
+                    pending.needs_rescan = true;
+                    return;
+                };
+                if event.need_rescan() {
+                    pending.needs_rescan = true;
+                    return;
+                }
+                let kind = event.kind;
+                for path in event.paths {
+                    for (real_root, root) in &aliases {
+                        let Ok(relative) = path.strip_prefix(real_root) else {
+                            continue;
+                        };
+                        let requested = if relative.as_os_str().is_empty() {
+                            root.clone()
+                        } else {
+                            root.join(relative)
+                        };
+                        if requested.starts_with(&internal_dir) || requested.starts_with(&index_dir)
+                        {
+                            continue;
+                        }
+                        let scope = use_ignore_rules
+                            .then(|| ignore_rule_scope(&requested))
+                            .flatten();
+                        let rules_changed = scope.is_some();
+                        let requested = scope.unwrap_or(requested);
+                        if vicaya_core::filter::should_index_path(&requested, &exclusions) {
+                            if let Some(recursive) = refresh_kind(kind, &requested) {
+                                pending.insert(requested, recursive || rules_changed);
+                            }
+                        }
+                    }
+                }
+            },
+            Config::default(),
+        )
+        .map_err(|error| vicaya_core::Error::Watcher(error.to_string()))?;
+
+        for real_path in watch_paths {
+            info!("Watching path: {}", real_path.display());
+            watcher
+                .watch(&real_path, RecursiveMode::Recursive)
+                .map_err(|error| vicaya_core::Error::Watcher(error.to_string()))?;
+        }
+        Ok(Self {
+            _watcher: watcher,
+            pending,
+        })
+    }
+}
+
+/// Filesystem watcher that reattaches when a configured root changes identity.
+pub struct FileWatcher {
+    config: vicaya_core::Config,
+    identities: Vec<Option<(PathBuf, u64, u64)>>,
+    subscription: Subscription,
+    next_root_check: Instant,
 }
 
 impl FileWatcher {
-    /// Create a new file watcher for the given paths.
-    pub fn new<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
-        let (tx, rx) = channel();
-
-        let mut watcher = RecommendedWatcher::new(tx, Config::default())
-            .map_err(|e| vicaya_core::Error::Watcher(e.to_string()))?;
-
-        for path in paths {
-            info!("Watching path: {}", path.as_ref().display());
-            watcher
-                .watch(path.as_ref(), RecursiveMode::Recursive)
-                .map_err(|e| vicaya_core::Error::Watcher(e.to_string()))?;
-        }
-
+    /// Subscribe before scanning so startup changes remain queued.
+    pub fn new(config: vicaya_core::Config) -> Result<Self> {
+        let identities = config
+            .index_roots
+            .iter()
+            .map(|path| root_identity(path))
+            .collect();
+        let subscription = Subscription::new(&config)?;
         Ok(Self {
-            _watcher: watcher,
-            receiver: rx,
+            config,
+            identities,
+            subscription,
+            next_root_check: Instant::now() + ROOT_CHECK_INTERVAL,
         })
     }
 
-    /// Get the next batch of index updates (non-blocking).
-    pub fn poll_updates(&self) -> Vec<IndexUpdate> {
-        let mut updates = Vec::new();
-
-        while let Ok(Ok(event)) = self.receiver.try_recv() {
-            debug!("File event: {:?}", event);
-            updates.extend(Self::event_to_updates(event));
-        }
-
-        updates
-    }
-
-    /// Convert a notify event to index updates.
-    fn event_to_updates(event: Event) -> Vec<IndexUpdate> {
-        use notify::event::{ModifyKind, RenameMode};
-        use notify::EventKind;
-
-        match event.kind {
-            EventKind::Create(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Create {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            EventKind::Modify(ModifyKind::Name(rename_mode)) => match rename_mode {
-                RenameMode::From => event
-                    .paths
-                    .into_iter()
-                    .map(|p| IndexUpdate::Delete {
-                        path: p.to_string_lossy().to_string(),
-                    })
-                    .collect(),
-                RenameMode::To => event
-                    .paths
-                    .into_iter()
-                    .map(|p| IndexUpdate::Create {
-                        path: p.to_string_lossy().to_string(),
-                    })
-                    .collect(),
-                RenameMode::Both => Self::ordered_move_update(event.paths),
-                RenameMode::Any | RenameMode::Other => Self::heuristic_move_update(event.paths),
-            },
-            EventKind::Modify(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Modify {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            EventKind::Remove(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Delete {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn ordered_move_update(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        match paths.as_slice() {
-            [from, to] => vec![IndexUpdate::Move {
-                from: from.to_string_lossy().to_string(),
-                to: to.to_string_lossy().to_string(),
-            }],
-            _ => Self::best_effort_modify_updates(paths),
-        }
-    }
-
-    fn heuristic_move_update(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        match paths.as_slice() {
-            [first, second] => {
-                let (from, to) = match (first.exists(), second.exists()) {
-                    (false, true) => (first, second),
-                    (true, false) => (second, first),
-                    _ => (first, second),
-                };
-
-                vec![IndexUpdate::Move {
-                    from: from.to_string_lossy().to_string(),
-                    to: to.to_string_lossy().to_string(),
-                }]
+    /// Take coalesced path requests without waiting for any reconciliation.
+    pub fn poll_updates(&mut self) -> WatchBatch {
+        let now = Instant::now();
+        let mut changed_roots = Vec::new();
+        let mut old_paths = BTreeMap::new();
+        if now >= self.next_root_check {
+            self.next_root_check = now + ROOT_CHECK_INTERVAL;
+            let identities: Vec<_> = self
+                .config
+                .index_roots
+                .iter()
+                .map(|path| root_identity(path))
+                .collect();
+            if identities != self.identities {
+                match Subscription::new(&self.config) {
+                    Ok(subscription) => {
+                        changed_roots.extend(
+                            self.config
+                                .index_roots
+                                .iter()
+                                .zip(self.identities.iter().zip(&identities))
+                                .filter(|(_, (old, new))| old != new)
+                                .map(|(path, _)| path.clone()),
+                        );
+                        self.identities = identities;
+                        let old = std::mem::replace(&mut self.subscription, subscription);
+                        old_paths = std::mem::take(&mut old.pending.lock().unwrap().paths);
+                        self.subscription.pending.lock().unwrap().needs_rescan = true;
+                    }
+                    Err(error) => warn!("Could not reattach filesystem watcher: {error}"),
+                }
             }
-            _ => Self::best_effort_modify_updates(paths),
+        }
+
+        let pending = std::mem::take(&mut *self.subscription.pending.lock().unwrap());
+        let mut paths = pending.paths;
+        for (path, recursive) in old_paths {
+            paths
+                .entry(path)
+                .and_modify(|current| *current |= recursive)
+                .or_insert(recursive);
+        }
+        for path in changed_roots {
+            paths.insert(path, true);
+        }
+        WatchBatch {
+            updates: paths
+                .into_iter()
+                .map(|(path, recursive)| IndexUpdate { path, recursive })
+                .collect(),
+            needs_reconcile: pending.needs_rescan,
         }
     }
+}
 
-    fn best_effort_modify_updates(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        // Some backends may emit a rename without both endpoints. Upsert whatever
-        // paths we have as a best-effort; the daemon can dedupe by inode.
-        paths
-            .into_iter()
-            .map(|p| IndexUpdate::Modify {
-                path: p.to_string_lossy().to_string(),
-            })
-            .collect()
+fn root_identity(path: &Path) -> Option<(PathBuf, u64, u64)> {
+    let resolved = path.canonicalize().ok()?;
+    let metadata = resolved.metadata().ok()?;
+    metadata
+        .is_dir()
+        .then(|| (resolved, metadata.dev(), metadata.ino()))
+}
+
+fn refresh_kind(kind: EventKind, path: &Path) -> Option<bool> {
+    Some(match kind {
+        EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+        | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other)
+        | EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::Any | MetadataKind::Permissions | MetadataKind::Ownership,
+        )) => path.is_dir(),
+        EventKind::Create(_) | EventKind::Remove(_) => false,
+        EventKind::Modify(_) | EventKind::Any => false,
+        _ => return None,
+    })
+}
+
+fn ignore_rule_scope(path: &Path) -> Option<PathBuf> {
+    if matches!(path.file_name()?.to_str()?, ".ignore" | ".gitignore") {
+        return path.parent().map(Path::to_path_buf);
     }
+    for (ending, levels) in [(".git", 1), (".git/info", 2), (".git/info/exclude", 3)] {
+        if path.ends_with(ending) {
+            return path.ancestors().nth(levels).map(Path::to_path_buf);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{ModifyKind, RenameMode};
-    use notify::EventKind;
+    use notify::event::RenameMode;
 
     #[test]
-    fn rename_both_trusts_ordered_pair() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        std::fs::write(&from, "").unwrap();
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            paths: vec![from.clone(), to.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let from_str = from.to_string_lossy().to_string();
-        let to_str = to.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from: f, to: t } if f == &from_str && t == &to_str
-            ),
-            "expected Move from={} to={}, got: {:?}",
-            from.display(),
-            to.display(),
-            updates
-        );
+    fn ambiguous_rename_and_mount_both_refresh_subtrees() {
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)));
+        assert_eq!(refresh_kind(rename.kind, Path::new("fixture")), Some(true));
+        let mount = Event::new(EventKind::Create(CreateKind::Other)).set_info("mount");
+        assert_eq!(refresh_kind(mount.kind, Path::new("fixture")), Some(true));
     }
 
     #[test]
-    fn rename_both_preserves_reported_order_even_if_paths_look_reversed() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        // Simulate post-rename state: destination exists, source does not. For
-        // RenameMode::Both we still trust the ordered pair supplied by notify.
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            paths: vec![to.clone(), from.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let reported_from = to.to_string_lossy().to_string();
-        let reported_to = from.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from, to } if from == &reported_from && to == &reported_to
-            ),
-            "expected Move from={} to={} without heuristic correction, got: {:?}",
-            to.display(),
-            from.display(),
-            updates
-        );
-    }
-
-    #[test]
-    fn rename_any_uses_existence_heuristic_for_direction() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-            paths: vec![to.clone(), from.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let from_str = from.to_string_lossy().to_string();
-        let to_str = to.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from: f, to: t } if f == &from_str && t == &to_str
-            ),
-            "expected heuristic Move from={} to={}, got: {:?}",
-            from.display(),
-            to.display(),
-            updates
-        );
-    }
-
-    #[test]
-    fn rename_other_with_ambiguous_paths_falls_back_to_modify() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.txt");
-        let second = dir.path().join("second.txt");
-        let third = dir.path().join("third.txt");
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Other)),
-            paths: vec![first.clone(), second.clone(), third.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let expected: Vec<String> = vec![first, second, third]
-            .into_iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
-
-        assert_eq!(updates.len(), 3);
-        for (update, path) in updates.iter().zip(expected.iter()) {
-            assert!(
-                matches!(update, IndexUpdate::Modify { path: candidate } if candidate == path),
-                "expected Modify for {}, got: {:?}",
-                path,
-                update
-            );
+    fn directory_permission_notifications_refresh_the_subtree() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("child");
+        std::fs::write(&child, "").unwrap();
+        for kind in [MetadataKind::Any, MetadataKind::Ownership] {
+            let event = EventKind::Modify(ModifyKind::Metadata(kind));
+            assert_eq!(refresh_kind(event, root.path()), Some(true));
+            assert_eq!(refresh_kind(event, &child), Some(false));
         }
+    }
+
+    #[test]
+    fn repeated_notifications_share_capacity_and_keep_recursive_scope() {
+        let mut pending = Pending::default();
+        let path = PathBuf::from("fixture");
+        for _ in 0..=EVENT_CAPACITY {
+            pending.insert(path.clone(), false);
+        }
+        pending.insert(path.clone(), true);
+        assert_eq!(pending.paths, BTreeMap::from([(path, true)]));
+        assert!(!pending.needs_rescan);
+    }
+
+    #[test]
+    fn reattaches_when_a_moved_root_remains_reachable_through_a_symlink() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        let moved = fixture.path().join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let config = vicaya_core::Config {
+            index_roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let mut watcher = FileWatcher::new(config).unwrap();
+        let original_identity = watcher.identities.clone();
+
+        std::fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &root).unwrap();
+        watcher.next_root_check = Instant::now();
+        let batch = watcher.poll_updates();
+
+        assert_ne!(watcher.identities, original_identity);
+        assert!(batch.needs_reconcile);
+        assert!(batch
+            .updates
+            .iter()
+            .any(|update| update.path == root && update.recursive));
+    }
+
+    #[test]
+    fn overflow_hint_preserves_pending_paths_and_is_consumed_once() {
+        let mut config = vicaya_core::Config::default();
+        config.index_roots.clear();
+        let mut watcher = FileWatcher::new(config).unwrap();
+        let seed = 0x55CAFEu64;
+        println!("overflow fixture seed {seed:#x}");
+        let mut random = seed;
+        let mut expected = BTreeMap::new();
+        for _ in 0..32 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let path = PathBuf::from(format!("fixture-{}", (random >> 32) % 8));
+            let recursive = (random >> 31) & 1 == 0;
+            expected
+                .entry(path.clone())
+                .and_modify(|r| *r |= recursive)
+                .or_insert(recursive);
+            let mut pending = watcher.subscription.pending.lock().unwrap();
+            pending.insert(path, recursive);
+            pending.needs_rescan = true;
+        }
+
+        let batch = watcher.poll_updates();
+        let actual: BTreeMap<_, _> = batch
+            .updates
+            .into_iter()
+            .map(|request| (request.path, request.recursive))
+            .collect();
+        assert!(batch.needs_reconcile);
+        assert_eq!(actual, expected);
+        assert!(!watcher.poll_updates().needs_reconcile);
     }
 }
