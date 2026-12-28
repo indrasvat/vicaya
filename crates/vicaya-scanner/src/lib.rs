@@ -1,7 +1,8 @@
 //! vicaya-scanner: Parallel filesystem scanner.
 
-use ignore::gitignore::GitignoreBuilder;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 use vicaya_core::{Config, Result};
 use vicaya_index::{FileMeta, FileTable, StringArena, TrigramIndex};
@@ -12,6 +13,50 @@ pub struct ScannedFile {
     pub mtime: i64,
     pub dev: u64,
     pub ino: u64,
+}
+
+/// Coalesced exact paths and subtrees to refresh with the normal walker.
+pub struct ScanPaths {
+    entries: BTreeMap<PathBuf, bool>,
+    ancestors: HashSet<PathBuf>,
+}
+
+impl ScanPaths {
+    /// Drop redundant requests underneath an already selected subtree.
+    pub fn new(paths: BTreeMap<PathBuf, bool>) -> Self {
+        let mut entries = BTreeMap::new();
+        let mut ancestors = HashSet::new();
+        for (path, recursive) in paths {
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|parent| entries.get(parent) == Some(&true))
+            {
+                continue;
+            }
+            ancestors.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+            entries.insert(path, recursive);
+        }
+        Self { entries, ancestors }
+    }
+
+    /// Whether a path is in the result set (ancestor directories may be traversed).
+    pub fn includes(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+            || path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| self.entries.get(ancestor) == Some(&true))
+    }
+
+    /// Exact and recursive selections after coalescing.
+    pub fn entries(&self) -> &BTreeMap<PathBuf, bool> {
+        &self.entries
+    }
+
+    fn visits(&self, path: &Path) -> bool {
+        self.ancestors.contains(path) || self.includes(path)
+    }
 }
 
 /// Scanner for building the initial index.
@@ -40,13 +85,15 @@ impl Scanner {
 
         for root in &self.config.index_roots {
             info!("Scanning root: {}", root.display());
-            self.scan_root(
-                root,
-                &mut file_table,
-                &mut string_arena,
-                &mut trigram_index,
-                &cancelled,
-            )?;
+            self.walk_root(root, None, &cancelled, |path, scanned| {
+                self.add_to_index(
+                    path,
+                    scanned,
+                    &mut file_table,
+                    &mut string_arena,
+                    &mut trigram_index,
+                );
+            })?;
         }
 
         if cancelled() {
@@ -61,18 +108,34 @@ impl Scanner {
         })
     }
 
-    /// Scan a single root directory.
-    fn scan_root(
+    /// Visit selected entries using the same traversal and ignore rules as a full scan.
+    pub fn visit_paths(
+        &self,
+        paths: &Arc<ScanPaths>,
+        cancelled: impl Fn() -> bool,
+        mut visit: impl FnMut(&Path, ScannedFile),
+    ) -> Result<()> {
+        for root in &self.config.index_roots {
+            if paths.visits(root) {
+                self.walk_root(root, Some(Arc::clone(paths)), &cancelled, &mut visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_root(
         &self,
         root: &Path,
-        file_table: &mut FileTable,
-        string_arena: &mut StringArena,
-        trigram_index: &mut TrigramIndex,
+        paths: Option<Arc<ScanPaths>>,
         cancelled: &impl Fn() -> bool,
+        mut visit: impl FnMut(&Path, ScannedFile),
     ) -> Result<()> {
         let mut scanned_entries = 0usize;
         let mut entry_errors = 0usize;
+        let state_dir = vicaya_core::paths::vicaya_dir();
+        let index_dir = self.config.index_path.clone();
         let exclusions = self.config.exclusions.clone();
+        let selection = paths.clone();
         let mut walker = ignore::WalkBuilder::new(root);
         walker
             .follow_links(false)
@@ -83,7 +146,11 @@ impl Scanner {
             .git_exclude(self.config.respect_ignore_files)
             .require_git(false)
             .filter_entry(move |entry| {
-                vicaya_core::filter::should_index_path(entry.path(), &exclusions)
+                let path = entry.path();
+                !path.starts_with(&state_dir)
+                    && !path.starts_with(&index_dir)
+                    && vicaya_core::filter::should_index_path(path, &exclusions)
+                    && selection.as_ref().is_none_or(|paths| paths.visits(path))
             });
 
         for entry in walker.build() {
@@ -101,19 +168,17 @@ impl Scanner {
             let Some(file_type) = entry.file_type() else {
                 continue;
             };
-            if !(file_type.is_file() || file_type.is_dir()) {
+            if !(file_type.is_file() || file_type.is_dir())
+                || paths
+                    .as_ref()
+                    .is_some_and(|paths| !paths.includes(entry.path()))
+            {
                 continue;
             }
 
             scanned_entries += 1;
             if let Some(scanned) = self.scan_file(entry.path()) {
-                self.add_to_index(
-                    entry.path(),
-                    scanned,
-                    file_table,
-                    string_arena,
-                    trigram_index,
-                );
+                visit(entry.path(), scanned);
             }
         }
 
@@ -133,13 +198,14 @@ impl Scanner {
     /// Check if a path should be indexed.
     #[cfg(test)]
     fn should_index(&self, path: &Path) -> bool {
-        should_index_path(&self.config, path, path.is_dir())
+        vicaya_core::filter::should_index_path(path, &self.config.exclusions)
     }
 
     /// Scan a single file and extract metadata.
     fn scan_file(&self, path: &Path) -> Option<ScannedFile> {
-        let metadata = match std::fs::metadata(path) {
-            Ok(m) => m,
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() || m.is_dir() => m,
+            Ok(_) => return None,
             Err(e) => {
                 warn!("Failed to read metadata for {}: {}", path.display(), e);
                 return None;
@@ -198,99 +264,6 @@ impl Scanner {
 
         let file_id = file_table.insert(meta);
         trigram_index.add(file_id, &name);
-    }
-}
-
-/// Check if a path should be indexed under the same high-level rules used by
-/// the scanner. This is also used by the daemon for incremental watcher events.
-pub fn should_index_path(config: &Config, path: &Path, is_dir: bool) -> bool {
-    vicaya_core::filter::should_index_path(path, &config.exclusions)
-        && !is_ignored_by_repo_rules(config, path, is_dir)
-}
-
-fn is_ignored_by_repo_rules(config: &Config, path: &Path, is_dir: bool) -> bool {
-    if !config.respect_ignore_files {
-        return false;
-    }
-
-    let Some(root) = matching_index_root(config, path) else {
-        return false;
-    };
-    let Some(stop_at) = path.parent() else {
-        return false;
-    };
-
-    let mut ignored = false;
-    let mut dirs = Vec::new();
-    let mut current = stop_at;
-    loop {
-        if current.starts_with(root) {
-            dirs.push(current.to_path_buf());
-        }
-        if current == root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent;
-    }
-    dirs.reverse();
-
-    for dir in dirs {
-        ignored = apply_ignore_file(&dir.join(".gitignore"), &dir, path, is_dir, ignored);
-        ignored = apply_ignore_file(&dir.join(".ignore"), &dir, path, is_dir, ignored);
-        ignored = apply_ignore_file(&dir.join(".git/info/exclude"), &dir, path, is_dir, ignored);
-    }
-
-    ignored
-}
-
-fn matching_index_root<'a>(config: &'a Config, path: &Path) -> Option<&'a Path> {
-    config
-        .index_roots
-        .iter()
-        .filter(|root| path.starts_with(root))
-        .max_by_key(|root| root.components().count())
-        .map(|root| root.as_path())
-}
-
-fn apply_ignore_file(
-    ignore_file: &Path,
-    ignore_root: &Path,
-    path: &Path,
-    is_dir: bool,
-    current: bool,
-) -> bool {
-    if !ignore_file.is_file() {
-        return current;
-    }
-
-    let mut builder = GitignoreBuilder::new(ignore_root);
-    if let Some(err) = builder.add(ignore_file) {
-        warn!(
-            "Failed to read ignore file {}: {}",
-            ignore_file.display(),
-            err
-        );
-        return current;
-    }
-    let matcher = match builder.build() {
-        Ok(matcher) => matcher,
-        Err(err) => {
-            warn!(
-                "Failed to parse ignore file {}: {}",
-                ignore_file.display(),
-                err
-            );
-            return current;
-        }
-    };
-
-    match matcher.matched_path_or_any_parents(path, is_dir) {
-        ignore::Match::Ignore(_) => true,
-        ignore::Match::Whitelist(_) => false,
-        ignore::Match::None => current,
     }
 }
 
@@ -552,9 +525,11 @@ mod tests {
         let ignored = root.path().join("generated/schema.rs");
         std::fs::write(&ignored, "").unwrap();
 
-        let config = test_config(root.path(), true);
-
-        assert!(!should_index_path(&config, &ignored, false));
+        let scanner = Scanner::new(test_config(root.path(), true));
+        let paths = Arc::new(ScanPaths::new(BTreeMap::from([(ignored, false)])));
+        scanner
+            .visit_paths(&paths, || false, |path, _| panic!("Unexpected {path:?}"))
+            .unwrap();
     }
 
     #[test]

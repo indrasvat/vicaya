@@ -1,282 +1,183 @@
-//! vicaya-watcher: FSEvents-based file watcher.
+//! Filesystem notifications for refreshing indexed paths.
 
-use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
-use tracing::{debug, info};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
 use vicaya_core::Result;
 
-/// Events that update the index.
+const EVENT_CAPACITY: usize = 8192;
+const ROOT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Paths whose current contents should be checked, regardless of event order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IndexUpdate {
-    /// A new file was created.
-    Create { path: String },
-    /// A file was modified.
-    Modify { path: String },
-    /// A file was deleted.
-    Delete { path: String },
-    /// A file was moved/renamed.
-    Move { from: String, to: String },
+    Create {
+        path: String,
+    },
+    Modify {
+        path: String,
+    },
+    Delete {
+        path: String,
+    },
+    Move {
+        from: String,
+        to: String,
+    },
+    /// Refresh a subtree or all roots when notification coverage is uncertain.
+    Rescan {
+        path: Option<String>,
+    },
 }
 
-/// File system watcher.
-pub struct FileWatcher {
+struct Subscription {
     _watcher: RecommendedWatcher,
-    receiver: Receiver<notify::Result<Event>>,
+    receiver: Receiver<Event>,
+    lost_events: Arc<AtomicBool>,
+    aliases: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Subscription {
+    fn new(roots: &[PathBuf]) -> Result<Self> {
+        let (tx, receiver) = sync_channel(EVENT_CAPACITY);
+        let lost_events = Arc::new(AtomicBool::new(false));
+        let lost = Arc::clone(&lost_events);
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| {
+                if !event.is_ok_and(|event| tx.try_send(event).is_ok()) {
+                    lost.store(true, Ordering::Release);
+                }
+            },
+            Config::default(),
+        )
+        .map_err(|error| vicaya_core::Error::Watcher(error.to_string()))?;
+
+        let mut aliases = Vec::new();
+        for root in roots {
+            let Ok(real_path) = root.canonicalize() else {
+                continue;
+            };
+            if !aliases.iter().any(|(path, _)| path == &real_path) {
+                info!("Watching path: {}", root.display());
+                watcher
+                    .watch(&real_path, RecursiveMode::Recursive)
+                    .map_err(|error| vicaya_core::Error::Watcher(error.to_string()))?;
+            }
+            aliases.push((real_path, root.clone()));
+        }
+        Ok(Self {
+            _watcher: watcher,
+            receiver,
+            lost_events,
+            aliases,
+        })
+    }
+}
+
+/// Filesystem watcher that reattaches when a configured root changes identity.
+pub struct FileWatcher {
+    roots: Vec<PathBuf>,
+    identities: Vec<Option<(u64, u64)>>,
+    subscription: Subscription,
+    next_root_check: Instant,
 }
 
 impl FileWatcher {
-    /// Create a new file watcher for the given paths.
-    pub fn new<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
-        let (tx, rx) = channel();
-
-        let mut watcher = RecommendedWatcher::new(tx, Config::default())
-            .map_err(|e| vicaya_core::Error::Watcher(e.to_string()))?;
-
-        for path in paths {
-            info!("Watching path: {}", path.as_ref().display());
-            watcher
-                .watch(path.as_ref(), RecursiveMode::Recursive)
-                .map_err(|e| vicaya_core::Error::Watcher(e.to_string()))?;
-        }
-
+    /// Subscribe before scanning so startup changes remain queued.
+    pub fn new(paths: &[PathBuf]) -> Result<Self> {
+        let identities = paths.iter().map(|path| root_identity(path)).collect();
+        let subscription = Subscription::new(paths)?;
         Ok(Self {
-            _watcher: watcher,
-            receiver: rx,
+            roots: paths.to_vec(),
+            identities,
+            subscription,
+            next_root_check: Instant::now() + ROOT_CHECK_INTERVAL,
         })
     }
 
-    /// Get the next batch of index updates (non-blocking).
-    pub fn poll_updates(&self) -> Vec<IndexUpdate> {
-        let mut updates = Vec::new();
-
-        while let Ok(Ok(event)) = self.receiver.try_recv() {
-            debug!("File event: {:?}", event);
-            updates.extend(Self::event_to_updates(event));
+    /// Drain a bounded batch without blocking. Dropped events trigger a rescan.
+    pub fn poll_updates(&mut self) -> Vec<IndexUpdate> {
+        if Instant::now() >= self.next_root_check {
+            self.next_root_check = Instant::now() + ROOT_CHECK_INTERVAL;
+            let identities: Vec<_> = self.roots.iter().map(|path| root_identity(path)).collect();
+            if identities != self.identities {
+                match Subscription::new(&self.roots) {
+                    Ok(subscription) => {
+                        self.identities = identities;
+                        self.subscription = subscription;
+                        return vec![IndexUpdate::Rescan { path: None }];
+                    }
+                    Err(error) => warn!("Could not reattach filesystem watcher: {error}"),
+                }
+            }
         }
 
+        let mut updates = Vec::new();
+        for event in self.subscription.receiver.try_iter().take(EVENT_CAPACITY) {
+            if event.need_rescan() {
+                self.subscription.lost_events.store(true, Ordering::Release);
+            } else {
+                for path in &event.paths {
+                    for (real_root, root) in &self.subscription.aliases {
+                        if let Ok(relative) = path.strip_prefix(real_root) {
+                            let requested = if relative.as_os_str().is_empty() {
+                                root.clone()
+                            } else {
+                                root.join(relative)
+                            };
+                            if let Some(update) = path_update(&event, &requested) {
+                                updates.push(update);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.subscription.lost_events.swap(false, Ordering::AcqRel) {
+            return vec![IndexUpdate::Rescan { path: None }];
+        }
         updates
     }
+}
 
-    /// Convert a notify event to index updates.
-    fn event_to_updates(event: Event) -> Vec<IndexUpdate> {
-        use notify::event::{ModifyKind, RenameMode};
-        use notify::EventKind;
+fn root_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = path.metadata().ok()?;
+    metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
+}
 
-        match event.kind {
-            EventKind::Create(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Create {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            EventKind::Modify(ModifyKind::Name(rename_mode)) => match rename_mode {
-                RenameMode::From => event
-                    .paths
-                    .into_iter()
-                    .map(|p| IndexUpdate::Delete {
-                        path: p.to_string_lossy().to_string(),
-                    })
-                    .collect(),
-                RenameMode::To => event
-                    .paths
-                    .into_iter()
-                    .map(|p| IndexUpdate::Create {
-                        path: p.to_string_lossy().to_string(),
-                    })
-                    .collect(),
-                RenameMode::Both => Self::ordered_move_update(event.paths),
-                RenameMode::Any | RenameMode::Other => Self::heuristic_move_update(event.paths),
-            },
-            EventKind::Modify(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Modify {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            EventKind::Remove(_) => event
-                .paths
-                .into_iter()
-                .map(|p| IndexUpdate::Delete {
-                    path: p.to_string_lossy().to_string(),
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn ordered_move_update(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        match paths.as_slice() {
-            [from, to] => vec![IndexUpdate::Move {
-                from: from.to_string_lossy().to_string(),
-                to: to.to_string_lossy().to_string(),
-            }],
-            _ => Self::best_effort_modify_updates(paths),
-        }
-    }
-
-    fn heuristic_move_update(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        match paths.as_slice() {
-            [first, second] => {
-                let (from, to) = match (first.exists(), second.exists()) {
-                    (false, true) => (first, second),
-                    (true, false) => (second, first),
-                    _ => (first, second),
-                };
-
-                vec![IndexUpdate::Move {
-                    from: from.to_string_lossy().to_string(),
-                    to: to.to_string_lossy().to_string(),
-                }]
-            }
-            _ => Self::best_effort_modify_updates(paths),
-        }
-    }
-
-    fn best_effort_modify_updates(paths: Vec<std::path::PathBuf>) -> Vec<IndexUpdate> {
-        // Some backends may emit a rename without both endpoints. Upsert whatever
-        // paths we have as a best-effort; the daemon can dedupe by inode.
-        paths
-            .into_iter()
-            .map(|p| IndexUpdate::Modify {
-                path: p.to_string_lossy().to_string(),
-            })
-            .collect()
-    }
+fn path_update(event: &Event, path: &Path) -> Option<IndexUpdate> {
+    let path = path.to_string_lossy().into_owned();
+    Some(match event.kind {
+        EventKind::Create(CreateKind::Folder)
+        | EventKind::Remove(RemoveKind::Folder)
+        | EventKind::Modify(ModifyKind::Name(_)) => IndexUpdate::Rescan { path: Some(path) },
+        EventKind::Create(_) => IndexUpdate::Create { path },
+        EventKind::Remove(_) => IndexUpdate::Delete { path },
+        EventKind::Modify(_) | EventKind::Any => IndexUpdate::Modify { path },
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{ModifyKind, RenameMode};
-    use notify::EventKind;
+    use notify::event::RenameMode;
 
     #[test]
-    fn rename_both_trusts_ordered_pair() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        std::fs::write(&from, "").unwrap();
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            paths: vec![from.clone(), to.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let from_str = from.to_string_lossy().to_string();
-        let to_str = to.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from: f, to: t } if f == &from_str && t == &to_str
-            ),
-            "expected Move from={} to={}, got: {:?}",
-            from.display(),
-            to.display(),
-            updates
-        );
-    }
-
-    #[test]
-    fn rename_both_preserves_reported_order_even_if_paths_look_reversed() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        // Simulate post-rename state: destination exists, source does not. For
-        // RenameMode::Both we still trust the ordered pair supplied by notify.
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            paths: vec![to.clone(), from.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let reported_from = to.to_string_lossy().to_string();
-        let reported_to = from.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from, to } if from == &reported_from && to == &reported_to
-            ),
-            "expected Move from={} to={} without heuristic correction, got: {:?}",
-            to.display(),
-            from.display(),
-            updates
-        );
-    }
-
-    #[test]
-    fn rename_any_uses_existence_heuristic_for_direction() {
-        let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("old_name.txt");
-        let to = dir.path().join("new_name.txt");
-
-        std::fs::write(&to, "").unwrap();
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-            paths: vec![to.clone(), from.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let from_str = from.to_string_lossy().to_string();
-        let to_str = to.to_string_lossy().to_string();
-
-        assert_eq!(updates.len(), 1);
-        assert!(
-            matches!(
-                &updates[0],
-                IndexUpdate::Move { from: f, to: t } if f == &from_str && t == &to_str
-            ),
-            "expected heuristic Move from={} to={}, got: {:?}",
-            from.display(),
-            to.display(),
-            updates
-        );
-    }
-
-    #[test]
-    fn rename_other_with_ambiguous_paths_falls_back_to_modify() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.txt");
-        let second = dir.path().join("second.txt");
-        let third = dir.path().join("third.txt");
-
-        let event = notify::Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Other)),
-            paths: vec![first.clone(), second.clone(), third.clone()],
-            attrs: Default::default(),
-        };
-
-        let updates = FileWatcher::event_to_updates(event);
-        let expected: Vec<String> = vec![first, second, third]
-            .into_iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
-
-        assert_eq!(updates.len(), 3);
-        for (update, path) in updates.iter().zip(expected.iter()) {
-            assert!(
-                matches!(update, IndexUpdate::Modify { path: candidate } if candidate == path),
-                "expected Modify for {}, got: {:?}",
-                path,
-                update
-            );
+    fn ambiguous_rename_refreshes_each_reported_endpoint() {
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)));
+        for path in ["/project/old", "/project/new"] {
+            assert!(matches!(
+                path_update(&event, Path::new(path)),
+                Some(IndexUpdate::Rescan { path: Some(candidate) }) if candidate == path
+            ));
         }
     }
 }

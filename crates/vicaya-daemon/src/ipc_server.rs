@@ -1,6 +1,7 @@
 //! IPC server for daemon communication.
 
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::io::{BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -13,7 +14,7 @@ use vicaya_core::ipc::{Request, Response};
 use vicaya_core::smriti::SmritiStore;
 use vicaya_core::{Config, Result};
 use vicaya_index::{FileId, FileMeta, Query, QueryEngine};
-use vicaya_scanner::{IndexSnapshot, Scanner};
+use vicaya_scanner::{IndexSnapshot, ScanPaths, ScannedFile, Scanner};
 use vicaya_watcher::IndexUpdate;
 
 pub type SharedState = Arc<RwLock<DaemonState>>;
@@ -35,7 +36,6 @@ pub struct DaemonState {
     pub recent_updates: Vec<FileId>,
     pub smriti_file: PathBuf,
     pub smriti: SmritiStore,
-    pub inode_to_id: std::collections::HashMap<(u64, u64), FileId>,
     pub last_updated: i64,
     pub reconciling: bool,
     pub startup_notice: Option<String>,
@@ -43,21 +43,11 @@ pub struct DaemonState {
     retirement_probe: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-#[derive(Debug, Clone)]
 pub(crate) enum PreparedIndexUpdate {
-    CreateOrModify {
-        file: Option<PreparedFileMeta>,
-    },
-    Delete {
-        path: PathBuf,
-    },
-    Move {
-        from: PathBuf,
-        file: Option<PreparedFileMeta>,
-    },
+    Upsert(PreparedFileMeta),
+    Delete(String),
 }
 
-#[derive(Debug, Clone)]
 pub(crate) struct PreparedFileMeta {
     path: String,
     name: String,
@@ -67,58 +57,115 @@ pub(crate) struct PreparedFileMeta {
     ino: u64,
 }
 
-pub(crate) fn prepare_index_update(config: &Config, update: IndexUpdate) -> PreparedIndexUpdate {
-    match update {
-        IndexUpdate::Create { path } | IndexUpdate::Modify { path } => {
-            let path = PathBuf::from(path);
-            PreparedIndexUpdate::CreateOrModify {
-                file: prepare_file_meta(config, &path),
+pub(crate) struct PreparedRefresh {
+    paths: Arc<ScanPaths>,
+    files: HashMap<String, PreparedFileMeta>,
+}
+
+impl PreparedRefresh {
+    pub(crate) fn into_updates(self, state: &DaemonState) -> Vec<PreparedIndexUpdate> {
+        let mut updates = Vec::new();
+        if self.paths.entries().values().any(|&recursive| recursive) {
+            updates.extend(state.snapshot.file_table.iter().filter_map(|(_, meta)| {
+                if meta.path_len == 0 {
+                    return None;
+                }
+                let path = state
+                    .snapshot
+                    .string_arena
+                    .get(meta.path_offset, meta.path_len)?;
+                (self.paths.includes(Path::new(path)) && !self.files.contains_key(path))
+                    .then(|| PreparedIndexUpdate::Delete(path.to_owned()))
+            }));
+        } else {
+            for path in self.paths.entries().keys() {
+                let path = path.to_string_lossy();
+                if !self.files.contains_key(path.as_ref()) {
+                    updates.push(PreparedIndexUpdate::Delete(path.into_owned()));
+                }
             }
         }
-        IndexUpdate::Delete { path } => PreparedIndexUpdate::Delete {
-            path: PathBuf::from(path),
-        },
-        IndexUpdate::Move { from, to } => {
-            let to = PathBuf::from(to);
-            PreparedIndexUpdate::Move {
-                from: PathBuf::from(from),
-                file: prepare_file_meta(config, &to),
-            }
-        }
+        updates.extend(self.files.into_values().map(PreparedIndexUpdate::Upsert));
+        updates
     }
 }
 
-fn prepare_file_meta(config: &Config, path: &Path) -> Option<PreparedFileMeta> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if !(metadata.is_file() || metadata.is_dir()) {
-        return None;
+pub(crate) fn prepare_refresh(
+    config: &Config,
+    updates: impl IntoIterator<Item = IndexUpdate>,
+    shutdown: &AtomicBool,
+) -> Result<PreparedRefresh> {
+    let mut paths = BTreeMap::new();
+    let mut add_path = |path: String, recursive| {
+        let mut path = PathBuf::from(path);
+        let mut recursive = recursive;
+        if config.respect_ignore_files {
+            if let Some(root) = ignore_rule_scope(&path) {
+                path = root;
+                recursive = true;
+            }
+        }
+        paths
+            .entry(path)
+            .and_modify(|current| *current |= recursive)
+            .or_insert(recursive);
+    };
+    for update in updates {
+        match update {
+            IndexUpdate::Create { path }
+            | IndexUpdate::Modify { path }
+            | IndexUpdate::Delete { path } => add_path(path, false),
+            IndexUpdate::Rescan { path: Some(path) } => add_path(path, true),
+            IndexUpdate::Move { from, to } => {
+                add_path(from, true);
+                add_path(to, true);
+            }
+            IndexUpdate::Rescan { path: None } => {
+                paths = config
+                    .index_roots
+                    .iter()
+                    .cloned()
+                    .map(|root| (root, true))
+                    .collect();
+                break;
+            }
+        }
     }
+    let paths = Arc::new(ScanPaths::new(paths));
+    let mut files = HashMap::new();
+    Scanner::new(config.clone()).visit_paths(
+        &paths,
+        || shutdown.load(Ordering::Relaxed),
+        |path, file: ScannedFile| {
+            if let Some(name) = path.file_name() {
+                let path = path.to_string_lossy().into_owned();
+                files.insert(
+                    path.clone(),
+                    PreparedFileMeta {
+                        path,
+                        name: name.to_string_lossy().into_owned(),
+                        size: file.size,
+                        mtime: file.mtime,
+                        dev: file.dev,
+                        ino: file.ino,
+                    },
+                );
+            }
+        },
+    )?;
+    Ok(PreparedRefresh { paths, files })
+}
 
-    if !vicaya_scanner::should_index_path(config, path, metadata.is_dir()) {
-        return None;
+fn ignore_rule_scope(path: &Path) -> Option<PathBuf> {
+    if matches!(path.file_name()?.to_str()?, ".ignore" | ".gitignore") {
+        return path.parent().map(Path::to_path_buf);
     }
-
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-
-    let name = path.file_name()?.to_string_lossy().to_string();
-    if name.is_empty() {
-        return None;
+    for (ending, levels) in [(".git", 1), (".git/info", 2), (".git/info/exclude", 3)] {
+        if path.ends_with(ending) {
+            return path.ancestors().nth(levels).map(Path::to_path_buf);
+        }
     }
-
-    Some(PreparedFileMeta {
-        path: path.to_string_lossy().to_string(),
-        name,
-        size: metadata.len(),
-        mtime: metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    })
+    None
 }
 
 impl DaemonState {
@@ -149,7 +196,6 @@ impl DaemonState {
         } else {
             SmritiStore::default()
         };
-        let inode_to_id = build_inode_map(&snapshot);
         let last_updated = index_file
             .metadata()
             .and_then(|m| m.modified())
@@ -173,7 +219,6 @@ impl DaemonState {
             recent_updates: Vec::new(),
             smriti_file,
             smriti,
-            inode_to_id,
             last_updated,
             reconciling: false,
             startup_notice: None,
@@ -182,24 +227,18 @@ impl DaemonState {
         }
     }
 
-    pub fn apply_update(&mut self, update: IndexUpdate) {
-        let update = prepare_index_update(&self.config, update);
-        self.apply_prepared_update(update);
+    #[cfg(test)]
+    fn apply_update(&mut self, update: IndexUpdate) {
+        let refresh = prepare_refresh(&self.config, [update], &AtomicBool::new(false)).unwrap();
+        for update in refresh.into_updates(self) {
+            self.apply_prepared_update(update);
+        }
     }
 
     pub(crate) fn apply_prepared_update(&mut self, update: PreparedIndexUpdate) {
         match update {
-            PreparedIndexUpdate::CreateOrModify { file } => {
-                if let Some(file) = file {
-                    self.upsert_prepared(file);
-                }
-            }
-            PreparedIndexUpdate::Delete { path } => {
-                self.remove_path(&path);
-            }
-            PreparedIndexUpdate::Move { from, file } => {
-                self.move_prepared(&from, file);
-            }
+            PreparedIndexUpdate::Upsert(file) => self.upsert_prepared(file),
+            PreparedIndexUpdate::Delete(path) => self.remove_path(&path),
         }
     }
 
@@ -237,8 +276,7 @@ impl DaemonState {
                 .map(|ids| ids.capacity() * std::mem::size_of::<FileId>())
                 .sum::<usize>()
             + self.recent_order.capacity() * std::mem::size_of::<FileId>()
-            + self.recent_updates.capacity() * std::mem::size_of::<FileId>()
-            + hash_map_allocated_bytes(&self.inode_to_id)) as u64
+            + self.recent_updates.capacity() * std::mem::size_of::<FileId>()) as u64
     }
 
     fn path_hash(&self, path: &str) -> u64 {
@@ -484,121 +522,27 @@ impl DaemonState {
     }
 
     fn upsert_prepared(&mut self, file: PreparedFileMeta) {
-        let path_str = file.path.as_str();
-        let name_str = file.name.as_str();
-        let inode_key = (file.dev, file.ino);
+        let path = file.path.as_str();
+        let name = file.name.as_str();
 
-        if let Some(file_id) = self.get_file_id_for_path(path_str) {
-            let (old_inode_key, old_name) = {
-                let Some(meta) = self.snapshot.file_table.get(file_id) else {
-                    return;
-                };
-                let old_name = self
-                    .snapshot
-                    .string_arena
-                    .get(meta.name_offset, meta.name_len)
-                    .unwrap_or("")
-                    .to_string();
-                ((meta.dev, meta.ino), old_name)
-            };
-
-            if old_name != name_str {
-                self.remove_name_mapping(file_id, &old_name);
-            }
-
+        if let Some(file_id) = self.get_file_id_for_path(path) {
             let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
                 return;
             };
-
-            if old_inode_key != inode_key {
-                if self.inode_to_id.get(&old_inode_key) == Some(&file_id) {
-                    self.inode_to_id.remove(&old_inode_key);
-                }
-                self.inode_to_id.insert(inode_key, file_id);
+            if (meta.size, meta.mtime, meta.dev, meta.ino)
+                == (file.size, file.mtime, file.dev, file.ino)
+            {
+                return;
             }
-
-            if old_name != name_str {
-                self.snapshot.trigram_index.remove_text(file_id, &old_name);
-                self.snapshot.trigram_index.add(file_id, name_str);
-
-                let (name_offset, name_len) = self.snapshot.string_arena.add(name_str);
-                meta.name_offset = name_offset;
-                meta.name_len = name_len;
-            }
-
             meta.size = file.size;
             meta.mtime = file.mtime;
             meta.dev = file.dev;
             meta.ino = file.ino;
-
-            if old_name != name_str {
-                self.insert_name_mapping(file_id);
-            }
-            self.mark_recent_update(file_id);
-        } else if let Some(&file_id) = self.inode_to_id.get(&inode_key) {
-            // Same inode (dev+ino) already exists in the index under a different path; treat this
-            // as a move/rename even if the watcher didn't report the old path.
-            let (old_path, old_name) = {
-                let Some(meta) = self.snapshot.file_table.get(file_id) else {
-                    return;
-                };
-
-                let old_path = self
-                    .snapshot
-                    .string_arena
-                    .get(meta.path_offset, meta.path_len)
-                    .unwrap_or("")
-                    .to_string();
-
-                let old_name = self
-                    .snapshot
-                    .string_arena
-                    .get(meta.name_offset, meta.name_len)
-                    .unwrap_or("")
-                    .to_string();
-
-                (old_path, old_name)
-            };
-
-            if !old_path.is_empty() {
-                let _ = self.remove_path_mapping(&old_path);
-            }
-            if old_name != name_str {
-                self.remove_name_mapping(file_id, &old_name);
-            }
-
-            let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
-                return;
-            };
-
-            if old_name != name_str {
-                self.snapshot.trigram_index.remove_text(file_id, &old_name);
-                self.snapshot.trigram_index.add(file_id, name_str);
-
-                let (name_offset, name_len) = self.snapshot.string_arena.add(name_str);
-                meta.name_offset = name_offset;
-                meta.name_len = name_len;
-            }
-
-            let (path_offset, path_len) = self.snapshot.string_arena.add(path_str);
-            meta.path_offset = path_offset;
-            meta.path_len = path_len;
-            meta.size = file.size;
-            meta.mtime = file.mtime;
-            meta.dev = file.dev;
-            meta.ino = file.ino;
-
-            self.insert_path_mapping(path_str, file_id);
-            self.mark_path_order_dirty();
-            if old_name != name_str {
-                self.insert_name_mapping(file_id);
-            }
             self.mark_recent_update(file_id);
         } else {
-            let (path_offset, path_len) = self.snapshot.string_arena.add(path_str);
-            let (name_offset, name_len) = self.snapshot.string_arena.add(name_str);
-
-            let new_meta = FileMeta {
+            let (path_offset, path_len) = self.snapshot.string_arena.add(path);
+            let (name_offset, name_len) = self.snapshot.string_arena.add(name);
+            let file_id = self.snapshot.file_table.insert(FileMeta {
                 path_offset,
                 path_len,
                 name_offset,
@@ -607,146 +551,37 @@ impl DaemonState {
                 mtime: file.mtime,
                 dev: file.dev,
                 ino: file.ino,
-            };
-
-            let file_id = self.snapshot.file_table.insert(new_meta);
-            self.snapshot.trigram_index.add(file_id, name_str);
-            self.insert_path_mapping(path_str, file_id);
+            });
+            self.snapshot.trigram_index.add(file_id, name);
+            self.insert_path_mapping(path, file_id);
             self.mark_path_order_dirty();
             self.insert_name_mapping(file_id);
             self.mark_recent_update(file_id);
-            self.inode_to_id.insert(inode_key, file_id);
         }
-
         self.last_updated = now_epoch_seconds();
     }
 
-    fn remove_path(&mut self, path: &Path) {
-        let path_str = path.to_string_lossy();
-        let Some(file_id) = self.remove_path_mapping(path_str.as_ref()) else {
+    fn remove_path(&mut self, path: &str) {
+        let Some(file_id) = self.remove_path_mapping(path) else {
             return;
         };
-
-        self.tombstone_file(file_id);
-    }
-
-    fn tombstone_file(&mut self, file_id: FileId) {
-        let (inode_key, old_name) = {
-            let Some(meta) = self.snapshot.file_table.get(file_id) else {
-                return;
-            };
-            let old_name = self
-                .snapshot
-                .string_arena
-                .get(meta.name_offset, meta.name_len)
-                .unwrap_or("")
-                .to_string();
-            ((meta.dev, meta.ino), old_name)
-        };
-
-        if inode_key != (0, 0) && self.inode_to_id.get(&inode_key) == Some(&file_id) {
-            self.inode_to_id.remove(&inode_key);
-        }
-
-        self.mark_path_order_dirty();
-        self.remove_recent_update(file_id);
-        self.snapshot.trigram_index.remove_text(file_id, &old_name);
-        self.remove_name_mapping(file_id, &old_name);
-
         let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
             return;
         };
-
-        // Tombstone the entry (keeps IDs stable).
+        let old_name = self
+            .snapshot
+            .string_arena
+            .get(meta.name_offset, meta.name_len)
+            .unwrap_or("")
+            .to_owned();
         meta.path_len = 0;
         meta.name_len = 0;
         meta.size = 0;
         meta.mtime = 0;
-
-        self.last_updated = now_epoch_seconds();
-    }
-
-    fn move_prepared(&mut self, from: &Path, file: Option<PreparedFileMeta>) {
-        let from_str = from.to_string_lossy();
-        let Some(file_id) = self.remove_path_mapping(from_str.as_ref()) else {
-            // If we didn't know about the old path, treat as a create on the new path.
-            if let Some(file) = file {
-                self.upsert_prepared(file);
-            }
-            return;
-        };
-
-        let Some(file) = file else {
-            self.tombstone_file(file_id);
-            return;
-        };
-
-        let to_str = file.path.as_str();
-        let name_str = file.name.as_str();
-
-        if let Some(overwritten_id) = self
-            .get_file_id_for_path(to_str)
-            .filter(|&existing_id| existing_id != file_id)
-        {
-            let _ = self.remove_path_mapping(to_str);
-            self.remove_recent_update(overwritten_id);
-            self.tombstone_file(overwritten_id);
-        }
-
-        let (old_inode_key, old_name) = {
-            let Some(meta) = self.snapshot.file_table.get(file_id) else {
-                return;
-            };
-            let old_name = self
-                .snapshot
-                .string_arena
-                .get(meta.name_offset, meta.name_len)
-                .unwrap_or("")
-                .to_string();
-            ((meta.dev, meta.ino), old_name)
-        };
-
-        if old_name != name_str {
-            self.remove_name_mapping(file_id, &old_name);
-            self.snapshot.trigram_index.remove_text(file_id, &old_name);
-            self.snapshot.trigram_index.add(file_id, name_str);
-        }
-
-        let Some(meta) = self.snapshot.file_table.get_mut(file_id) else {
-            return;
-        };
-
-        if old_name != name_str {
-            let (name_offset, name_len) = self.snapshot.string_arena.add(name_str);
-            meta.name_offset = name_offset;
-            meta.name_len = name_len;
-        }
-
-        let (path_offset, path_len) = self.snapshot.string_arena.add(to_str);
-
-        meta.path_offset = path_offset;
-        meta.path_len = path_len;
-        meta.size = file.size;
-        meta.mtime = file.mtime;
-        meta.dev = file.dev;
-        meta.ino = file.ino;
-
-        let new_inode_key = (file.dev, file.ino);
-        if old_inode_key != new_inode_key {
-            if self.inode_to_id.get(&old_inode_key) == Some(&file_id) {
-                self.inode_to_id.remove(&old_inode_key);
-            }
-            self.inode_to_id.insert(new_inode_key, file_id);
-        } else {
-            self.inode_to_id.insert(new_inode_key, file_id);
-        }
-
-        self.insert_path_mapping(to_str, file_id);
         self.mark_path_order_dirty();
-        if old_name != name_str {
-            self.insert_name_mapping(file_id);
-        }
-        self.mark_recent_update(file_id);
+        self.remove_recent_update(file_id);
+        self.snapshot.trigram_index.remove_text(file_id, &old_name);
+        self.remove_name_mapping(file_id, &old_name);
         self.last_updated = now_epoch_seconds();
     }
 }
@@ -900,20 +735,6 @@ fn build_path_map(
     }
 
     (map, collisions)
-}
-
-fn build_inode_map(snapshot: &IndexSnapshot) -> std::collections::HashMap<(u64, u64), FileId> {
-    let mut map = std::collections::HashMap::with_capacity(snapshot.file_table.len());
-    for (file_id, meta) in snapshot.file_table.iter() {
-        if meta.path_len == 0 {
-            continue;
-        }
-        if meta.dev == 0 && meta.ino == 0 {
-            continue;
-        }
-        map.insert((meta.dev, meta.ino), file_id);
-    }
-    map
 }
 
 fn build_path_order(snapshot: &IndexSnapshot) -> Vec<FileId> {
@@ -1127,11 +948,16 @@ pub fn full_rebuild_from_disk(
         let applied_updates = {
             let mut rebuilt =
                 DaemonState::new(config, index_file.clone(), journal_file.clone(), snapshot);
-            let applied_updates = apply_journal_from_offset(&journal_file, journal_offset, |u| {
-                rebuilt.apply_update(u);
-            });
-            if applied_updates > 0 {
-                debug!("Applied {} journal updates after rebuild", applied_updates);
+            let mut updates = Vec::new();
+            let applied_updates =
+                apply_journal_from_offset(&journal_file, journal_offset, |update| {
+                    updates.push(update);
+                });
+            if !updates.is_empty() {
+                let refresh = prepare_refresh(&rebuilt.config, updates, shutdown)?;
+                for update in refresh.into_updates(&rebuilt) {
+                    rebuilt.apply_prepared_update(update);
+                }
             }
 
             rebuilt.snapshot.save(&index_file)?;
@@ -1681,11 +1507,6 @@ mod tests {
             .contains_key("/tmp/live/Cargo.toml"));
     }
 
-    fn inode_key_for(state: &DaemonState, file_id: FileId) -> (u64, u64) {
-        let meta = state.snapshot.file_table.get(file_id).unwrap();
-        (meta.dev, meta.ino)
-    }
-
     #[test]
     fn move_path_updates_maps_for_plain_rename() {
         let vicaya_dir = tempdir().unwrap();
@@ -1707,34 +1528,23 @@ mod tests {
         assert!(state
             .get_file_id_for_path(&from.to_string_lossy())
             .is_none());
-        assert_eq!(
-            state.get_file_id_for_path(&to.to_string_lossy()),
-            Some(file_id)
-        );
-        assert_eq!(
-            snapshot_path_for_id(&state.snapshot, file_id),
-            Some(to.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            state.inode_to_id.get(&inode_key_for(&state, file_id)),
-            Some(&file_id)
-        );
+        assert!(state.get_file_id_for_path(&to.to_string_lossy()).is_some());
+        assert_eq!(state.snapshot.file_table.get(file_id).unwrap().path_len, 0);
     }
 
     #[test]
-    fn move_path_tombstones_overwritten_destination_and_clears_inode_mapping() {
+    fn move_path_refreshes_overwritten_destination_and_tombstones_source() {
         let vicaya_dir = tempdir().unwrap();
         let root = tempdir().unwrap();
 
         let from = root.path().join("from.txt");
         let to = root.path().join("to.txt");
-        std::fs::write(&from, "from").unwrap();
+        std::fs::write(&from, "from source").unwrap();
         std::fs::write(&to, "to").unwrap();
 
         let mut state = build_state(root.path(), vicaya_dir.path());
         let from_id = state.get_file_id_for_path(&from.to_string_lossy()).unwrap();
         let overwritten_id = state.get_file_id_for_path(&to.to_string_lossy()).unwrap();
-        let overwritten_inode = inode_key_for(&state, overwritten_id);
 
         std::fs::rename(&from, &to).unwrap();
         state.apply_update(IndexUpdate::Move {
@@ -1747,17 +1557,15 @@ mod tests {
             .is_none());
         assert_eq!(
             state.get_file_id_for_path(&to.to_string_lossy()),
-            Some(from_id)
+            Some(overwritten_id)
         );
-        assert_eq!(state.inode_to_id.get(&overwritten_inode), None);
-
-        let tombstoned = state.snapshot.file_table.get(overwritten_id).unwrap();
+        assert_eq!(
+            state.snapshot.file_table.get(overwritten_id).unwrap().size,
+            11
+        );
+        let tombstoned = state.snapshot.file_table.get(from_id).unwrap();
         assert_eq!(tombstoned.path_len, 0);
         assert_eq!(tombstoned.name_len, 0);
-        assert!(
-            !state.inode_to_id.values().any(|&id| id == overwritten_id),
-            "overwritten destination should not survive in inode map"
-        );
     }
 
     #[test]
@@ -1792,6 +1600,7 @@ mod tests {
             .get_file_id_for_path(&excluded.to_string_lossy())
             .is_none());
 
+        std::fs::remove_file(&file).unwrap();
         state.apply_update(IndexUpdate::Delete {
             path: file.to_string_lossy().to_string(),
         });

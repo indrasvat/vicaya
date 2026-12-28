@@ -12,7 +12,7 @@ use vicaya_scanner::{IndexSnapshot, Scanner};
 use vicaya_watcher::{FileWatcher, IndexUpdate};
 
 use crate::ipc_server::{
-    prepare_index_update, DaemonState, IpcServer, PreparedIndexUpdate, SharedState,
+    prepare_refresh, DaemonState, IpcServer, PreparedIndexUpdate, SharedState,
 };
 
 const WATCHER_APPLY_CHUNK_SIZE: usize = 256;
@@ -46,6 +46,7 @@ fn main() -> Result<()> {
 
     let index_file = config.index_path.join("index.bin");
     let journal_file = config.index_path.join("index.journal");
+    let watcher = FileWatcher::new(&config.index_roots)?;
 
     // Check if index exists, otherwise build it
     let mut startup_notice = None;
@@ -101,6 +102,7 @@ fn main() -> Result<()> {
 
     // Start watcher thread
     let watcher_thread = start_watcher_thread(
+        watcher,
         config.clone(),
         Arc::clone(&state),
         Arc::clone(&shutdown),
@@ -171,12 +173,12 @@ fn clear_stale_journal(journal_file: &Path) -> Result<()> {
 }
 
 fn start_watcher_thread(
+    mut watcher: FileWatcher,
     config: Config,
     state: SharedState,
     shutdown: Arc<AtomicBool>,
     journal_lock: Arc<Mutex<()>>,
 ) -> Result<std::thread::JoinHandle<()>> {
-    let watcher = FileWatcher::new(&config.index_roots)?;
     let internal_dir = vicaya_core::paths::vicaya_dir();
     let index_dir = config.index_path.clone();
     let journal_file = config.index_path.join("index.journal");
@@ -193,14 +195,13 @@ fn start_watcher_thread(
                 continue;
             }
 
-            {
-                let _guard = journal_lock.lock().unwrap();
-                if let Err(e) = append_journal(&journal_file, &updates) {
-                    warn!("Failed to append journal: {}", e);
-                }
+            let _guard = journal_lock.lock().unwrap();
+            if let Err(e) = append_journal(&journal_file, &updates) {
+                warn!("Failed to append journal: {}", e);
             }
-
-            apply_watcher_updates(&state, updates);
+            if let Err(error) = apply_watcher_updates(&state, updates, &shutdown) {
+                warn!("Could not refresh indexed paths: {error}");
+            }
         }
 
         info!("Watcher thread exiting");
@@ -209,19 +210,18 @@ fn start_watcher_thread(
     Ok(handle)
 }
 
-fn apply_watcher_updates(state: &SharedState, updates: Vec<IndexUpdate>) {
+fn apply_watcher_updates(
+    state: &SharedState,
+    updates: Vec<IndexUpdate>,
+    shutdown: &AtomicBool,
+) -> Result<()> {
     let config = { state.read().unwrap().config.clone() };
-    let updates = prepare_watcher_updates(&config, updates);
+    let refresh = prepare_refresh(&config, updates, shutdown)?;
+    let updates = refresh.into_updates(&state.read().unwrap());
     apply_watcher_updates_chunked(state, updates, WATCHER_APPLY_CHUNK_SIZE, |_| {
         std::thread::yield_now();
     });
-}
-
-fn prepare_watcher_updates(config: &Config, updates: Vec<IndexUpdate>) -> Vec<PreparedIndexUpdate> {
-    updates
-        .into_iter()
-        .map(|update| prepare_index_update(config, update))
-        .collect()
+    Ok(())
 }
 
 fn apply_watcher_updates_chunked<F>(
@@ -233,18 +233,19 @@ fn apply_watcher_updates_chunked<F>(
     F: FnMut(usize),
 {
     let chunk_size = chunk_size.max(1);
-    let chunk_count = updates.len().div_ceil(chunk_size);
+    let mut updates = updates.into_iter().peekable();
 
-    for (idx, chunk) in updates.chunks(chunk_size).enumerate() {
+    let mut chunks = 0;
+    while updates.peek().is_some() {
         {
             let mut state = state.write().unwrap();
-            for update in chunk {
-                state.apply_prepared_update(update.clone());
+            for update in updates.by_ref().take(chunk_size) {
+                state.apply_prepared_update(update);
             }
         }
-
-        if idx + 1 < chunk_count {
-            after_chunk(idx + 1);
+        chunks += 1;
+        if updates.peek().is_some() {
+            after_chunk(chunks);
         }
     }
 }
@@ -385,8 +386,11 @@ fn is_internal_update(
         }
         vicaya_watcher::IndexUpdate::Move { from, to } => {
             is_internal_path(from, internal_dir, index_dir)
-                || is_internal_path(to, internal_dir, index_dir)
+                && is_internal_path(to, internal_dir, index_dir)
         }
+        IndexUpdate::Rescan { path } => path
+            .as_deref()
+            .is_some_and(|path| is_internal_path(path, internal_dir, index_dir)),
     }
 }
 
@@ -459,7 +463,7 @@ mod tests {
         std::fs::write(&first, "one").unwrap();
         std::fs::write(&second, "two").unwrap();
 
-        let updates = prepare_watcher_updates(
+        let refresh = prepare_refresh(
             &state.read().unwrap().config,
             vec![
                 IndexUpdate::Create {
@@ -469,7 +473,10 @@ mod tests {
                     path: second.to_string_lossy().to_string(),
                 },
             ],
-        );
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let updates = refresh.into_updates(&state.read().unwrap());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         let worker_state = Arc::clone(&state);
@@ -523,7 +530,7 @@ mod tests {
             internal_dir,
             index_dir
         ));
-        assert!(is_internal_update(
+        assert!(!is_internal_update(
             &IndexUpdate::Move {
                 from: "/tmp/repo/a".to_string(),
                 to: "/tmp/vicaya/index/index.bin".to_string(),
